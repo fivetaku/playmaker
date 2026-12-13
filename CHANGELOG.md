@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 (2026-12-13)
+
+- Codex 전용 매니페스트에서 빈 훅 목록을 지정해 Claude Code의 `modules` 훅을 읽을 때 발생하던 경고를 제거했다. Claude Code 훅은 그대로 유지한다.
+
 ## 0.3.0 (2026-11-23)
 
 - **Codex에서도 같은 스킬로 동작**: `skills/playmaker/SKILL.md`가 생겼다. Codex에는 mod 패널이 없어 브라우저 웹 보드 주소(`http://127.0.0.1:<포트>/`)를 알려 준다. 웹 서버에 `--codex <codex CLI> --thread <스레드 ID>` 옵션을 더해, 카드 행동이 `codex queue --thread <ID> --message <text>`로 그 스레드에 전달된다(연결 표시는 "Codex 스레드 <앞 8자리>"). Paseo 모드와 Claude Code 동작은 그대로다. 시험은 `tests/codex-mode.test.mjs`.
