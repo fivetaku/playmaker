@@ -62,11 +62,14 @@ function board() {
 const run = (cmd, argv, ms = 8000) => new Promise((ok, fail) =>
   execFile(cmd, argv, { timeout: ms, maxBuffer: 8 << 20 }, (e, out, err) => (e ? fail(new Error(String(err || e.message).trim().slice(0, 300))) : ok(out))))
 
-// 같은 프로젝트에서 도는 Paseo 세션 목록 (4초 캐시)
+// 같은 프로젝트에서 도는 Paseo 세션 목록. `paseo ls`는 부를 때마다 node 프로세스를 새로 띄우므로,
+// 메시지를 보내거나 연결을 바꾼 뒤 2분만 4초 간격으로 보고 그 밖에는 30초 간격으로 본다.
 let agentsCache = { at: 0, list: [] }
+let activeUntil = 0
+const watchClosely = () => { activeUntil = Date.now() + 120_000; agentsCache.at = 0 }
 async function agents() {
   if (!PASEO) return []
-  if (Date.now() - agentsCache.at < 4000) return agentsCache.list
+  if (Date.now() - agentsCache.at < (Date.now() < activeUntil ? 4000 : 30_000)) return agentsCache.list
   try {
     const all = JSON.parse(await run(PASEO, ['ls', '--json']))
     const home = homedir()
@@ -100,6 +103,7 @@ async function send(text, task, label) {
   if (!info.link) throw new Error('연결된 세션이 없습니다')
   if (CODEX_ON) await run(CODEX, ['queue', '--thread', THREAD, '--message', text], 15000)
   else await run(PASEO, ['send', info.link.id, '--no-wait', '--json', '--prompt', text], 15000)
+  watchClosely()
   sent.unshift({ at: Date.now(), to: info.link.name, task, label, text })
   sent.length = Math.min(sent.length, 30)
   return info.link
@@ -370,7 +374,9 @@ $('px').onclick=closePeek
 $('lkb').onclick=e=>{e.stopPropagation();menuOn=!menuOn;$('menu').classList.toggle('hidden',!menuOn);if(menuOn&&cache)renderMenu(cache)}
 document.addEventListener('click',e=>{if(menuOn&&!$('lk').contains(e.target)){menuOn=false;$('menu').classList.add('hidden')}})
 addEventListener('keydown',e=>{if(e.key==='Escape'){closePeek();return}if(/^(TEXTAREA|INPUT)$/.test(document.activeElement&&document.activeElement.tagName))return;if(e.metaKey||e.ctrlKey||e.altKey)return;if(e.key==='1'){view='board';rerender()}else if(e.key==='2'){view='list';rerender()}else if(e.key==='d'||e.key==='D'){open=!open;rerender()}else if(e.key==='t'||e.key==='T'){cycleTheme()}})
-apply();tick();setInterval(tick,2000);setInterval(()=>{ago();if(sel&&cache&&!cache.error&&!(document.activeElement&&document.activeElement.id==='ta'))renderPeek()},1000)
+// 보이지 않는 탭은 묻지 않는다. 그래야 서버가 "아무도 안 봄"을 알고 6시간 뒤 스스로 꺼진다
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()})
+apply();tick();setInterval(()=>{if(!document.hidden)tick()},2000);setInterval(()=>{ago();if(sel&&cache&&!cache.error&&!(document.activeElement&&document.activeElement.id==='ta'))renderPeek()},1000)
 </script></body></html>`
 
 const json = (res, code, v) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(v)) }
@@ -386,7 +392,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && (url.pathname === '/api/link' || url.pathname === '/api/send')) {
       if (!allowed(req)) return json(res, 403, { error: 'forbidden' })
       const b = await body(req)
-      if (url.pathname === '/api/link') { await agents(); setLink(String(b.agentId ?? ''), b.mode === 'auto' ? 'auto' : b.mode === 'explicit' ? 'explicit' : 'user'); return json(res, 200, await linkInfo()) }
+      if (url.pathname === '/api/link') { watchClosely(); await agents(); setLink(String(b.agentId ?? ''), b.mode === 'auto' ? 'auto' : b.mode === 'explicit' ? 'explicit' : 'user'); return json(res, 200, await linkInfo()) }
       const text = String(b.text ?? '').trim()
       if (!text) return json(res, 400, { error: '빈 메시지' })
       try { const to = await send(text.slice(0, 4000), String(b.task ?? '').slice(0, 40), String(b.label ?? '').slice(0, 60)); return json(res, 200, { ok: true, to: to.name }) } catch (e) { return json(res, 200, { error: String(e.message ?? e) }) }

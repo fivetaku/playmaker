@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process'
 import { chmodSync, mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import vm from 'node:vm'
 import { LOOP_ACTIONS } from '../hooks/parse.ts'
 
 const PLAN = `# PLAN
@@ -172,4 +173,53 @@ test('페이지: 루프 줄 자리와 루프 카드 행동(parse.ts와 같은 �
     assert.ok(html.includes(`'${label}'`), label)
     assert.ok(html.includes(`'${body}'`), label)
   }
+})
+
+// ── 아무도 안 볼 때의 비용 ──
+test('세션 목록: 조용할 때는 자주 묻지 않고, 메시지를 보낸 뒤에는 바로 다시 묻는다', async () => {
+  const lsLog = join(tmp, 'ls.log'), counting = join(tmp, 'paseo-count'), file = join(tmp, 'url2')
+  writeFileSync(counting, `#!/bin/sh\n[ "$1" = ls ] && echo x >> "${lsLog}"\nexec "${fake}" "$@"\n`)
+  chmodSync(counting, 0o755)
+  const calls = () => (existsSync(lsLog) ? readFileSync(lsLog, 'utf8').trim().split('\n').length : 0)
+  const wait = ms => new Promise(r => setTimeout(r, ms))
+  const p = spawn(process.execPath, [new URL('./server.mjs', import.meta.url).pathname, '--dir', goal, '--port', '4930', '--port-file', file, '--paseo', counting, '--project', tmp, '--agent', 'aaaa1111-0000'], { stdio: 'ignore' })
+  try {
+    for (let i = 0; i < 50 && !(existsSync(file) && readFileSync(file, 'utf8')); i++) await wait(100)
+    const u = readFileSync(file, 'utf8'), look = async () => (await fetch(u + 'api/board')).json()
+    assert.equal((await look()).link.name, '골 작업 세션')
+    assert.equal(calls(), 1)
+    await wait(4300)
+    assert.equal((await look()).link.name, '골 작업 세션')
+    assert.equal(calls(), 1)
+    const headers = { 'content-type': 'application/json', 'x-playmaker-token': readFileSync(file + '.token', 'utf8'), origin: u.replace(/\/$/, '') }
+    assert.equal((await (await fetch(u + 'api/send', { method: 'POST', headers, body: JSON.stringify({ text: '확인' }) })).json()).ok, true)
+    await look()
+    assert.equal(calls(), 2)
+    await wait(4300)
+    await look()
+    assert.equal(calls(), 3)
+  } finally { p.kill() }
+})
+
+test('페이지: 보이지 않는 탭은 묻지 않고, 다시 보이면 바로 묻는다', async () => {
+  const script = (await (await fetch(url)).text()).match(/<script>([\s\S]*)<\/script>/)[1]
+  const node = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : k === 'length' ? 0 : k === Symbol.iterator ? [][Symbol.iterator] : node), set: () => true, apply: () => node })
+  const on = {}, timers = [], asked = []
+  const document = { hidden: false, cookie: '', body: node, documentElement: node, activeElement: null, getElementById: () => node, querySelectorAll: () => [], querySelector: () => node, createElement: () => node, addEventListener: (k, f) => { (on[k] ??= []).push(f) } }
+  vm.runInNewContext(script, {
+    document, location: { search: '', href: url }, localStorage: { getItem: () => null, setItem() {} }, console, URLSearchParams, Date, setTimeout: () => 0,
+    addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }), setInterval: (f, ms) => { timers.push([ms, f]) },
+    fetch: path => { asked.push(path); return Promise.reject(new Error('시험')) },
+    ...Object.fromEntries(['vBoard', 'vList', 'vDone'].map(k => [k, node])),
+  })
+  const everyTwoSeconds = timers.find(([ms]) => ms === 2000)[1]
+  assert.deepEqual(asked, ['api/board'])
+  document.hidden = true
+  everyTwoSeconds(); on.visibilitychange.forEach(f => f())
+  assert.equal(asked.length, 1)
+  document.hidden = false
+  on.visibilitychange.forEach(f => f())
+  assert.equal(asked.length, 2)
+  everyTwoSeconds()
+  assert.equal(asked.length, 3)
 })
