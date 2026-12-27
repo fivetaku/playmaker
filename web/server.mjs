@@ -69,7 +69,7 @@ let activeUntil = 0
 const watchClosely = () => { activeUntil = Date.now() + 120_000; agentsCache.at = 0 }
 async function agents() {
   if (!PASEO) return []
-  if (Date.now() - agentsCache.at < (Date.now() < activeUntil ? 4000 : 30_000)) return agentsCache.list
+  if (Date.now() - agentsCache.at < (agentsCache.failed || Date.now() < activeUntil ? 4000 : 30_000)) return agentsCache.list
   try {
     const all = JSON.parse(await run(PASEO, ['ls', '--json']))
     const home = homedir()
@@ -79,7 +79,7 @@ async function agents() {
       return PROJECT ? cwd === PROJECT : DIR === cwd || DIR.startsWith(cwd + '/')
     })
     agentsCache = { at: Date.now(), list: mine.map(a => ({ id: a.id, shortId: a.shortId, name: a.name, status: a.status })) }
-  } catch { agentsCache.at = Date.now() }
+  } catch { agentsCache = { ...agentsCache, at: Date.now(), failed: true } } // 못 읽었으면 4초 뒤에 다시 묻는다
   return agentsCache.list
 }
 

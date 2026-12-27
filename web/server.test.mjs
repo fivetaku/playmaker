@@ -201,6 +201,21 @@ test('세션 목록: 조용할 때는 자주 묻지 않고, 메시지를 보낸 
   } finally { p.kill() }
 })
 
+test('세션 목록: 한 번 못 읽으면 30초를 기다리지 않고 4초 뒤에 다시 묻는다', async () => {
+  const mark = join(tmp, 'failed-once'), flaky = join(tmp, 'paseo-flaky'), file = join(tmp, 'url3')
+  writeFileSync(flaky, `#!/bin/sh\n[ -e "${mark}" ] || { : > "${mark}"; exit 1; }\nexec "${fake}" "$@"\n`)
+  chmodSync(flaky, 0o755)
+  const wait = ms => new Promise(r => setTimeout(r, ms))
+  const p = spawn(process.execPath, [new URL('./server.mjs', import.meta.url).pathname, '--dir', goal, '--port', '4950', '--port-file', file, '--paseo', flaky, '--project', tmp, '--agent', 'aaaa1111-0000'], { stdio: 'ignore' })
+  try {
+    for (let i = 0; i < 50 && !(existsSync(file) && readFileSync(file, 'utf8')); i++) await wait(100)
+    const look = async () => (await fetch(readFileSync(file, 'utf8') + 'api/board')).json()
+    assert.equal((await look()).link, null)
+    await wait(4300)
+    assert.equal((await look()).link.name, '골 작업 세션')
+  } finally { p.kill() }
+})
+
 test('페이지: 보이지 않는 탭은 묻지 않고, 다시 보이면 바로 묻는다', async () => {
   const script = (await (await fetch(url)).text()).match(/<script>([\s\S]*)<\/script>/)[1]
   const node = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : k === 'length' ? 0 : k === Symbol.iterator ? [][Symbol.iterator] : node), set: () => true, apply: () => node })
