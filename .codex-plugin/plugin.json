@@ -1,6 +1,6 @@
 {
   "name": "playmaker",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Open a local progress board for a Codex goal.",
   "skills": "./skills/",
   "hooks": { "hooks": {} }
