@@ -124,7 +124,7 @@ The command also returns a text summary, so it is useful where no pane can be dr
 
 ## Requirements
 
-- [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.287+** (mods), in the terminal or the desktop app's Code tab
+- [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.295+** (mods), in the terminal or the desktop app's Code tab
 - The pane docks beside the transcript in `/tui fullscreen` at 110+ columns; otherwise it opens above the prompt
 - Hosts that draw no panes (Paseo, `claude -p`, the VS Code chat, cloud sessions) run mods but cannot show the pane. There `/playmaker` answers with a text summary, and `/playmaker web` serves the same board as a local web page (127.0.0.1 only, refreshes every 2 seconds, needs Node 22.18+)
 - **Paseo:** playmaker notices it runs under Paseo, starts the web board when a goal is in progress and opens it as a Paseo browser tab (reusing the tab next time; drag it to a right split once). Answers go to the session that opened the board; press **받는 곳** (recipient) to pick another one

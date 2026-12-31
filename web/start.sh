@@ -18,10 +18,12 @@ if [ -n "$SAME" ] && { [ -z "$AGENT" ] || [ -z "$CLI" ] || health '"host":"paseo
   [ -n "$AGENT" ] && post "$U" "$T" api/link "{\"agentId\":\"$AGENT\",\"mode\":\"$MODE\"}"
   echo "URL $U reused"; exit 0
 fi
-set -- node "$R/web/server.mjs" --dir "$D" --port-file "$N"
+set -- node "$R/web/server.mjs" --dir "$D" --port-file "$N" --saved "$F"
 [ -n "$CLI" ] && set -- "$@" --paseo "$CLI"
 [ -n "$PROJ" ] && set -- "$@" --project "$PROJ"
 [ -n "$AGENT" ] && set -- "$@" --agent "$AGENT"
+# 세션이 시작되며 저절로 켠 것이면 옛 보드가 글을 보내던 대화를 이어받는다. 방금 연 상관없는 대화가 답을 받게 되지 않게
+[ -n "$MINE" ] && [ -n "$AGENT" ] && [ "$MODE" = auto ] && L=$(curl --noproxy '*' -fsS --max-time 8 "${U}api/board" 2>/dev/null | sed -n 's/.*"link":{"id":"\([^"]*\)".*/\1/p') && [ -n "$L" ] && set -- "$@" --link "$L"
 nohup "$@" >"$F.log" 2>&1 </dev/null &
 i=0
 while [ $i -lt 50 ] && [ ! -s "$N" ] && kill -0 $! 2>/dev/null; do sleep 0.1; i=$((i + 1)); done

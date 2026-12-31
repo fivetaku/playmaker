@@ -124,7 +124,7 @@ playmaker 会在当前文件夹向下两层内查找,打开最近修改的目标
 
 ## 环境要求
 
-- [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.287+**(mods),终端或桌面应用的 Code 标签页
+- [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.295+**(mods),终端或桌面应用的 Code 标签页
 - 在终端中,面板需要 `/tui fullscreen` 且宽度 110 列以上才会停靠在对话旁;否则显示在输入框上方
 - 无法绘制面板的宿主(Paseo、`claude -p`、VS Code 聊天、云端会话)中,`/playmaker` 返回文本摘要,`/playmaker web` 则以本地网页提供同一看板(仅 127.0.0.1,每 2 秒刷新,需要 Node 22.18+)
 - **Paseo:** playmaker 会识别出自己运行在 Paseo 中,有进行中的目标时自动启动网页看板并以 Paseo 浏览器标签打开(之后复用该标签,只需拖到右侧分栏一次)。回答会发给打开看板的那个会话;按 **받는 곳**(接收方)可以改选其他会话

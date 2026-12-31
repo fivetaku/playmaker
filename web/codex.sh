@@ -12,4 +12,4 @@ look "$D" "$R" "$F"
 if [ -n "$SAME" ] && health "\"thread\":\"$CODEX_THREAD_ID\""; then echo "URL $U reused"; exit 0; fi
 # 새 서버가 뜨면(이 셸의 번호를 이어받는다) 옛 서버를 끈다. 옛 스레드로 켠 보드를 그대로 두면 답이 옛 대화로 간다
 ( while [ ! -s "$N" ] && kill -0 $$ 2>/dev/null; do sleep 0.1; done; [ -s "$N" ] && swap "$D" "$F" "$N" ) >/dev/null 2>&1 &
-exec node "$R/web/server.mjs" --dir "$D" --port-file "$N" --codex "$(command -v codex)" --thread "$CODEX_THREAD_ID"
+exec node "$R/web/server.mjs" --dir "$D" --port-file "$N" --saved "$F" --codex "$(command -v codex)" --thread "$CODEX_THREAD_ID"

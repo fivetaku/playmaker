@@ -27,7 +27,8 @@ const H = {
   planTitle: /^#\s+(.+?)\s*$/,
   asks: /^##\s*(?:부탁|Requests)\s*$/,
   checks: /^##\s*(?:사람 확인 항목|Human Checks)\s*$/,
-  checkbox: /^\s*[-*]\s*\[([ xX✓>!])\]\s*(?:\**(M\d+[a-z]?-T\d+)\**\s*[:：]\s*)?(.+?)\s*$/,
+  // 모르는 표시(`[~]` 미룸 등)가 붙은 일도 안 끝난 일로 읽는다. 빼 버리면 남은 일이 있는데 다 끝났다고 하게 된다
+  checkbox: /^\s*[-*]\s*\[([ xX✓>!~?/*-])\]\s*(?:\**(M\d+[a-z]?-T\d+)\**\s*[:：]\s*)?(.+?)\s*$/,
   // 골잡이가 새로 만든 골은 "마일스톤 1 시작 전"이라고 적는다. 이름이 나왔어도 하는 중이 아니다
   notYet: /시작\s*전|시작하지\s*않|not\s+(?:yet\s+)?started|before\s+(?:the\s+)?start|開始前|未開始|未开始|尚未开始/i,
   waitWords: /대기|동석|사람\s*(?:측정|확인|판단|증거)|blocked|waiting|on hold|needs? (?:human|user)/i,
@@ -36,18 +37,20 @@ const H = {
 const MARK: Record<string, TaskState> = { ' ': 'todo', '>': 'doing', x: 'done', X: 'done', '✓': 'done', '!': 'waiting' }
 
 // 기록에 섞인 색 코드와 제어 문자를 뺀다. 그 글자 하나 때문에 화면이 통째로 비지 않게
-const printable = (s: string) => s.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '').replace(/\r(?!\n)/g, '\n').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '')
+const printable = (s: string) => s.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)?/g, '').replace(/\r(?!\n)/g, '\n').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '')
 
-// 코드 펜스 밖의 줄. 한 줄에서 열고 닫은 ```는 펜스가 아니고, 닫지 않은 펜스는 없는 것으로 본다(뒤에 적힌 부탁과 막힘 줄이 통째로 사라지지 않게)
-function outsideFences(text: string): string[] {
+// 코드 펜스 밖의 줄. 한 줄에서 열고 닫은 ```는 펜스가 아니고, 닫지 않은 펜스는 없는 것으로 본다(뒤에 적힌 부탁과 막힘 줄이 통째로 사라지지 않게).
+// keep이면 들여 쓴 펜스(방법 칸에 딸린 명령)의 줄은 `명령`으로 바꿔 남긴다. 맨 앞에서 시작하는 펜스는 견본이라 늘 건너뛴다
+function outsideFences(text: string, keep = false): string[] {
   const lines = text.split(/\r?\n/)
   const out: string[] = []
   for (let i = 0; i < lines.length; i++) {
     const open = lines[i]!.match(/^\s*(?:(`{3,})[^`]*|(~{3,}).*)$/)
     const mark = open?.[1] ?? open?.[2]
     const end = mark ? lines.findIndex((l, j) => j > i && l.trim().startsWith(mark) && !/[^`~\s]/.test(l)) : -1
-    if (end > 0) i = end
-    else out.push(lines[i]!)
+    if (end < 0) { out.push(lines[i]!); continue }
+    if (keep && /^\s/.test(lines[i]!)) out.push(...lines.slice(i + 1, end).filter(l => l.trim()).map(l => `    \`${l.trim()}\``))
+    i = end
   }
   return out
 }
@@ -138,23 +141,27 @@ function bodyOf(lines: string[], h: Head, heads: Head[]): string[] {
   return out
 }
 
-// PROGRESS 완료 섹션에서 그 마일스톤을 가리키는 최상위 bullet과 하위 항목
-function doneEntry(doneText: string, m: { id: string; name: string }): { hit: boolean; sub: string[] } {
+// 단계의 한 부분만 적은 기록: 작업 하나("- M2-T1: …")이거나, 단계 번호 바로 뒤에 일부·진행이라고 적었다
+const PART = /^[-*]\s+\**(?:M\d+[a-z]?-T\d|(?:M|마일스톤\s*|Milestone\s*)\d+[a-z]?\**\s*(?:일부|진행|part|in progress))/i
+
+// PROGRESS 완료 섹션에서 그 마일스톤을 가리키는 최상위 bullet과 하위 항목. part는 그 단계의 일 하나라도 적혀 있는가
+function doneEntry(doneText: string, m: { id: string; name: string }): { hit: boolean; part: boolean; sub: string[] } {
   const lines = doneText.split(/\r?\n/)
+  const part = lines.some(l => PART.test(l) && mentionsId(l, m.id))
   const i = lines.findIndex(l => {
-    if (!/^[-*]\s/.test(l)) return false
+    if (!/^[-*]\s/.test(l) || PART.test(l)) return false
     if (mentionsId(l, m.id)) return true
     const head = clean(l.replace(/^[-*]\s+/, ''))
     return m.name.length >= 2 && head.startsWith(m.name)
   })
-  if (i < 0) return { hit: false, sub: [] }
+  if (i < 0) return { hit: false, part, sub: [] }
   const sub: string[] = []
   for (const l of lines.slice(i + 1)) {
     if (/^[-*]\s/.test(l)) break
     const s = l.match(/^\s{2,}[-*]\s+(.+)$/)
     if (s) sub.push(clean(s[1]))
   }
-  return { hit: true, sub }
+  return { hit: true, part, sub }
 }
 
 // "현재 마일스톤" 산문에서 그 마일스톤 ID가 나온 구간만 잘라 본다
@@ -206,16 +213,19 @@ function planName(lines: string[], dir: string): string {
 }
 
 const ALL_DONE = /(?:전체|모두)\s*완료|all\s+(?:milestones\s+)?(?:complete|done)/i
+// "모두 완료"라는 말이 있어도 끝나지 않았다는 글: "전체 완료까지 한 단계", "아직 모두 완료 전", "구현 모두 완료, 실기기 확인 대기"
+const NOT_ALL = /(?:전체|모두)\s*완료\s*(?:까지|전(?!체)|아님|가\s*아|되지|하지|하려면|하면|조건)|(?:아직|빼고|제외하고|나머지는?)\s*(?:전체|모두)\s*완료|(?:not|almost|nearly)\s+all|all\s+(?:milestones\s+)?(?:complete|done)\s+(?:except|but)/i
+const AWAITS = /(?:확인|측정|승인|결정|판단|답)\s*(?:을|를)?\s*(?:대기|기다)|waiting for|pending approval/i
 
 // "모두 완료"가 골 전체를 말하는가. 앞에 단계 번호가 있으면(한 단계 이야기이면) 그 번호들이 골의 단계 전부일 때만 그렇다
 function claimsAllDone(text: string, ids: string[]): boolean {
   return text.split(/[.。;；\n]/).some(s => {
     const at = s.search(ALL_DONE)
-    if (at < 0) return false
+    if (at < 0 || NOT_ALL.test(s)) return false
     const before = s.slice(0, at)
     const spans = [...before.matchAll(/(?:M|마일스톤\s*|Milestone\s*)(\d+)\s*[~–-]\s*(?:M|마일스톤\s*|Milestone\s*)?(\d+)/gi)]
     const said = ids.filter(id => mentionsId(before, id) || spans.some(m => Number(m[1]) <= parseInt(id) && parseInt(id) <= Number(m[2])))
-    return said.length === 0 ? !/진행\s*중|in progress/i.test(text) : said.length === ids.length
+    return said.length === 0 ? !/진행\s*중|in progress/i.test(text) && !AWAITS.test(text) : said.length === ids.length
   })
 }
 
@@ -230,9 +240,12 @@ export function parseBoard(dir: string, planText: string, progressText: string):
   const at = new Set(heads.map(h => h.line))
   // 번호 모양이 낯설거나 같은 번호가 되풀이된 제목은 아래에 안 끝난 일이 있을 때만 알린다
   const openUnder = (i: number) => { for (const l of lines.slice(i + 1)) { if (/^##\s/.test(l)) return false; const m = l.match(H.checkbox); if (m && MARK[m[1]!] !== 'done') return true } return false }
+  // 어느 단계에도 들지 않은 안 끝난 일(작업 번호가 붙은 것)이 있으면 그 위의 ## 제목도 못 읽은 단계다
+  const inStep = new Set(heads.flatMap(h => bodyOf(lines, h, heads).map((_, k) => h.line + 1 + k)))
+  const strayUnder = (i: number) => { for (let j = i + 1; j < lines.length && !/^##\s/.test(lines[j]!); j++) if (!inStep.has(j) && /^\s*(?:[-*+]|\d+[.)])\s*\[[^\]xX✓]\]\s*\**M[\w.]+-T\d/.test(lines[j]!)) return true; return false }
   const unread = lines.filter((l, i) => {
     const n = l.match(H.numbered)
-    return !at.has(i) && ((n && !read.has(n[1]!)) || (/^##\s.*(?:마일스톤|Milestone)\s*#?\d/i.test(l) && openUnder(i)))
+    return !at.has(i) && ((n && !read.has(n[1]!)) || (/^##\s.*(?:마일스톤|Milestone)\s*#?\d/i.test(l) && openUnder(i)) || (/^##\s/.test(l) && strayUnder(i)))
   }).map(l => clean(l.replace(/^##\s*/, '')))
   // 하다 만 단계가 있으면 그것이 지금 단계다. "현재 마일스톤" 글은 단계와 단계 사이일 때만 쓴다
   const halfway = heads.some(h => {
@@ -253,7 +266,7 @@ export function parseBoard(dir: string, planText: string, progressText: string):
     const boxes = body.map(l => l.match(H.checkbox)).filter(Boolean) as RegExpMatchArray[]
     const entry = doneEntry(doneText, h)
     const clause = currentClause(currentText, h.id)
-    const progressDone = saysAllDone || entry.hit || ALL_DONE.test(clause)
+    const progressDone = saysAllDone || entry.hit || (ALL_DONE.test(clause) && !NOT_ALL.test(clause) && !/M\d+[a-z]?-T\d|진행\s*중|대기|남았|남음|in progress|waiting|remaining/i.test(clause))
     const progressCurrent = mentionsId(currentText, h.id) && !H.notYet.test(clause)
     const clauseWaiting = progressCurrent && H.waitWords.test(clause)
 
@@ -263,7 +276,7 @@ export function parseBoard(dir: string, planText: string, progressText: string):
       const started = tasks.some(t => t.state !== 'todo')
       const status = all ? 'done' : started || (progressCurrent && !halfway) ? 'current' : 'todo'
       if (progressDone && !all) mismatch.push(`「${h.name}」 단계는 끝났다고 적혀 있는데 안 끝난 일이 ${tasks.filter(t => t.state !== 'done').length}개 있습니다. 어느 쪽이 맞는지 대화에 물어봐 주세요.`)
-      if (all && !progressDone && doneText) unlogged.push(h.name)
+      if (all && !progressDone && !entry.part && doneText) unlogged.push(h.name)
       return { id: h.id, name: h.name, status, waiting: tasks.some(t => t.state === 'waiting'), tasks, purpose, scope, doneWhen, source: 'checklist' }
     }
 
@@ -330,9 +343,12 @@ function isAllDone(b: Board): boolean {
 export function leftover(b: Board): string {
   if (!stepsDone(b)) return ''
   if (b.unread.length) return '읽지 못한 단계가 있어 다 끝났는지는 알 수 없습니다.'
+  if (b.acceptanceInvalid) return '완료 기준을 읽지 못해 다 끝났는지는 알 수 없습니다.'
   const a = b.acceptance
   if (a && a.passed < a.total) return `완료 기준 ${a.total}개 중 ${a.total - a.passed}개가 아직 통과하지 못했습니다.`
-  return b.loop?.status === 'active' ? '마지막 확인이 아직 끝나지 않았습니다.' : ''
+  // 도는 중이거나 답을 기다리거나 도중에 멈춘 루프. 멈췄어도 마지막 검증이 모두 통과했으면 끝난 것으로 본다
+  const l = b.loop
+  return l && l.status !== 'done' && !(l.status === 'stopped' && l.total && l.passed === l.total) ? '마지막 확인이 아직 끝나지 않았습니다.' : ''
 }
 
 export const openAsks = (b: Board): Ask[] => b.asks.filter(a => a.open)
@@ -378,10 +394,12 @@ export function parseBlocks(progress: string): string[] {
 function askState(text: string, asks: Ask[]): 'open' | 'done' | null {
   const ids: string[] = text.match(/^\s*[[(]?(?:Q\d+(?=$|[^0-9A-Za-z가-힣]|(?:와|과|은|는|이|가|을|를|의|에|도)(?![가-힣]))(?:와|과)?[\s,·&/:\])]*)+/)?.[0].match(/Q\d+/g) ?? []
   const hit = asks.filter(a => ids.includes(a.id))
-  return hit.length === 0 ? null : hit.some(a => a.open) ? 'open' : 'done'
+  if (hit.some(a => a.open)) return 'open'
+  // "Q1 답대로 바꿨지만 결제가 거절됐다"는 답을 받은 뒤에 새로 멈춘 것이다
+  return hit.length === 0 || /^\s*[[(]?Q\d+[\s\])]*(?:의\s*)?답(?:대로|으로|을\s*받(?:았|고|은|아서))|^\s*Q\d+\s+(?:is\s+|was\s+)?answered/i.test(text) ? null : 'done'
 }
 
-const ASK_HEAD = /^\s{0,3}[-*]\s*\[([ xX✓>!])\]\s*\**(Q\d+)\**(?!\d)\s*(.*)$/
+const ASK_HEAD = /^\s{0,3}[-*]\s*\[([ xX✓>!~?/*-])\]\s*\**(Q\d+)\**(?!\d)\s*(.*)$/
 const ASK_FIELD: [RegExp, string][] = [
   [/^(?:부탁|Request)$/i, 'text'], [/^(?:이유|Why)$/i, 'why'], [/^(?:방법|How)$/i, 'how'], [/^(?:답|Answers?)$/i, 'answers'],
   [/^(?:주의|Caution)$/i, 'caution'], [/^(?:확인|Check)$/i, 'check'], [/^(?:원문|Raw)$/i, 'raw'], [/^(?:결과|Result)$/i, 'result'],
@@ -393,7 +411,7 @@ export function parseAsks(progress: string): Ask[] {
   const found: Raw[] = []
   let cur: Raw | null = null
   let inside = false
-  for (const line of outsideFences(progress)) {
+  for (const line of outsideFences(progress, true)) {
     if (/^#{1,6}\s/.test(line)) { cur = null; inside = H.asks.test(line); continue }
     const h = line.match(ASK_HEAD)
     if (h) {
@@ -414,7 +432,8 @@ export function parseAsks(progress: string): Ask[] {
       continue
     }
     if (name && cur.last === 'answers' && cur.f.answers && indent <= cur.indent) { cur.last = ''; continue } // 모르는 칸(`추천: …`)은 답이 아니다
-    const text = line.trim().replace(/^(?:[-*]|\d+[.)])\s+/, '')
+    if (cur.last === 'answers' && /^\s+`[^`]+`$/.test(line)) continue // 답 칸에 딸린 명령은 답이 아니다
+    const text = line.trim().replace(cur.last === 'answers' ? /^(?:[-*]|\d+[.)])\s+/ : /^[-*]\s+/, '') // 방법의 차례 번호는 남긴다
     if (cur.last === 'answers' && /^\s+(?:[-*]|\d+[.)])\s/.test(line)) cur.items.push(text) // 답을 줄마다 적은 경우
     else if (cur.last) cur.f[cur.last] = `${cur.f[cur.last]} ${text}`.trim() // 줄이 넘어간 경우
   }
@@ -435,6 +454,7 @@ export function parseAsks(progress: string): Ask[] {
       why: plain(r.f.why ?? ''),
       how: plain(r.f.how ?? ''),
       answers: withCaution(distinct([...splitAnswers(r.f.answers ?? ''), ...r.items.map(toAnswer)]), caution),
+      caution: NOTHING.test(caution) ? '' : caution,
       unsure: !caution,
     }]
   })
@@ -473,8 +493,10 @@ function toAnswer(s: string): Answer {
   return label.trim() ? { label: unquote(label), effect: effect.trim(), caution: '' } : { label: unquote(plain(s)), effect: '', caution: '' }
 }
 
-// 주의 글이 어느 답을 말하는지 확실할 때만 그 답에 붙이고, 아니면 모든 답에 붙인다. 틀리면 위험한 답이 확인 없이 나간다.
-// 확실하다 = 문장마다 이름으로 말한 답이 있고(따옴표로 묶었거나 "유료는 …"처럼 문장이 그 이름으로 시작), 이름으로 세지 않은 답은 글에 나오지 않는다
+// 주의 글이 어느 답을 말하는지 확실할 때만 그 답에 붙이고, 조금이라도 애매하면 모든 답에 붙인다. 틀리면 위험한 답이 확인 없이 나간다.
+// 확실하다 = ① 문장마다 이름으로 말한 답이 있고(따옴표로 묶었거나 "유료는 …"처럼 문장이 그 이름으로 시작)
+// ② 그 밖의 답은 낱말의 첫머리도 글에 나오지 않으며("보내기"와 "보내도") ③ "말고", "아니면", "지만"이나 "나중에"만처럼 다른 답을 돌려 말하는 말이 없다
+const ROUNDABOUT = /아니(?:면|고|거나|라면)|않으면|말고|외에|밖에|빼고|빼면|뺀|제외|나머지|지만|반면|except|unless|other than|\bbut\b|\bonly\b|\bwhile\b|whereas|以外/i
 function withCaution(answers: Answer[], caution: string): Answer[] {
   if (!caution || NOTHING.test(caution)) return answers
   let left = caution
@@ -485,12 +507,15 @@ function withCaution(answers: Answer[], caution: string): Answer[] {
     if (hit) left = left.split(a.label).join('\n')
     return hit
   }))
-  const sure = answers.every(a => named.has(a) || !left.includes(a.label)) && caution.split(/[.!?。]\s+/).filter(s => /\S/.test(s)).every(s => [...named].some(a => s.includes(a.label)))
+  const hinted = (a: Answer) => left.includes(a.label) || (a.label.match(/[가-힣]{2,}|[A-Za-z]{3,}|[\u3040-\u30ff\u4e00-\u9fff]{2,}/g) ?? [])
+    .some(w => (/[A-Za-z]/.test(w) ? new RegExp(`\\b${w.slice(0, 4)}`, 'i').test(left) : left.includes(w.slice(0, 2))))
+  const sure = !ROUNDABOUT.test(caution) && !/\n["”'’」』`]?만/.test(left) && answers.every(a => named.has(a) || !hinted(a)) && caution.split(/[.!?。]\s+/).filter(s => /\S/.test(s)).every(s => [...named].some(a => s.includes(a.label)))
   return answers.map(a => (!sure || named.has(a) ? { ...a, caution } : a))
 }
 
-// 어느 답의 주의인지 적혀 있지 않아 모든 답에 똑같이 붙은 주의. 화면은 답마다 되풀이하지 않고 카드에 한 번만 보인다
+// 어느 답의 주의인지 적혀 있지 않아 모든 답에 똑같이 붙은 주의. 화면은 답마다 되풀이하지 않고 카드에 한 번만 보인다. 고를 답이 없는 부탁의 주의도 여기에 보인다
 export function commonCaution(a: Ask): string {
+  if (a.answers.length === 0) return a.caution
   const first = a.answers[0]?.caution ?? ''
   return a.answers.length > 1 && a.answers.every(x => x.caution === first) ? first : ''
 }
@@ -499,9 +524,9 @@ export function commonCaution(a: Ask): string {
 export function parseChecks(validationText: string): Check[] {
   const validation = printable(validationText)
   // 다른 언어로 적힌 골은 절 이름을 알 수 없으니 H 번호가 붙은 체크 줄로 찾는다
-  const rows = section(validation, H.checks) || validation.split(/\r?\n/).filter(l => /^\s*[-*]\s*\[[ xX✓>!]\]\s*\**H\d/.test(l)).join('\n')
+  const rows = section(validation, H.checks) || validation.split(/\r?\n/).filter(l => /^\s*[-*]\s*\[[ xX✓>!~?/*-]\]\s*\**H\d/.test(l)).join('\n')
   return rows.split('\n').flatMap(l => {
-    const m = l.match(/^\s*[-*]\s*(?:\[([ xX✓>!])\]\s*)?(?:\**(H\d+[a-z]?)\**(?:\s*[:：.—–-])?\s+)?(.+?)\s*$/)
+    const m = l.match(/^\s*[-*]\s*(?:\[([ xX✓>!~?/*-])\]\s*)?(?:\**(H\d+[a-z]?)\**(?:\s*[:：.—–-])?\s+)?(.+?)\s*$/)
     if (!m || (m[1] === undefined && !m[2])) return []
     const said = m[3] ?? ''
     const blocks = /\((?:완료를 막음|blocks completion)\)/i.test(said)
@@ -526,17 +551,19 @@ export function acceptanceLine(b: Board): string {
   return b.acceptance ? `완료 기준 ${b.acceptance.passed}/${b.acceptance.total} 통과` : ''
 }
 
-// 첫 화면에 띄울 경고: 읽지 못한 단계 제목, 끝났다는데 남은 일이 있는 단계. 무엇을 하면 되는지까지 적는다
+const UNREAD_CRITERIA = '완료 기준을 몇 개 통과했는지 읽지 못했습니다. 대화에 "acceptance.json 파일을 고쳐 줘"라고 적어 주세요.'
+
+// 첫 화면에 띄울 경고: 읽지 못한 단계 제목, 끝났다는데 남은 일이 있는 단계, 단계가 다 끝났는데 읽지 못한 완료 기준. 무엇을 하면 되는지까지 적는다
 export function warnings(b: Board): string[] {
   const lost = b.unread.length ? `읽지 못한 단계가 ${b.unread.length}개 있습니다: ${b.unread.join(', ')}.` : b.milestones.length ? '' : '단계를 하나도 찾지 못했습니다.'
-  return [...(lost ? [`${lost} 대화에 "PLAN.md 단계 제목을 '## 마일스톤 1: 이름' 모양으로 고쳐 줘"라고 적어 주세요.`] : []), ...b.mismatch]
+  return [...(lost ? [`${lost} 대화에 "PLAN.md 단계 제목을 '## 마일스톤 1: 이름' 모양으로 고쳐 줘"라고 적어 주세요.`] : []), ...b.mismatch, ...(b.acceptanceInvalid && stepsDone(b) ? [UNREAD_CRITERIA] : [])]
 }
 
 // 작업판에만 더 띄우는 것
 export function notes(b: Board): string[] {
   return [
     ...(b.unlogged.length ? [`일은 모두 끝났는데 끝났다는 기록이 아직 없는 단계: ${b.unlogged.join(', ')}. 하실 일은 없습니다.`] : []),
-    ...(b.acceptanceInvalid ? ['완료 기준을 몇 개 통과했는지 읽지 못했습니다. 대화에 "acceptance.json 파일을 고쳐 줘"라고 적어 주세요.'] : []),
+    ...(b.acceptanceInvalid && !stepsDone(b) ? [UNREAD_CRITERIA] : []),
   ]
 }
 
@@ -590,7 +617,8 @@ export function nudge(b: Board, stale: boolean): string {
 export function restLine(b: Board): string {
   if (b.allDone) return '더 하실 일은 없습니다.'
   if (!b.milestones.length) return '읽을 수 있는 단계가 없습니다.'
-  return b.unread.length ? '읽을 수 있는 단계는 모두 끝났습니다.' : '단계는 모두 끝났지만 골은 아직 끝나지 않았습니다.'
+  if (b.unread.length) return '읽을 수 있는 단계는 모두 끝났습니다.'
+  return b.acceptanceInvalid ? '단계는 모두 끝났습니다. 골이 끝났는지는 알 수 없습니다.' : '단계는 모두 끝났지만 골은 아직 끝나지 않았습니다.'
 }
 
 // 한 줄 요약: "골 5단계 중 3단계 끝 · 내 차례 2". sent는 답을 보내고 확인을 기다리는 부탁 번호
@@ -658,7 +686,7 @@ export function summaryText(b: Board): string {
     `**${askNo(b, a)}${a.text}**`,
     a.why,
     a.how ? `방법: ${a.how}` : '',
-    a.answers.map(x => `- ${x.label}${x.effect ? `: ${x.effect}` : ''}${x.caution ? ` (주의: ${x.caution})` : ''}`).join('\n'),
+    a.answers.map(x => `- ${x.label}${x.effect ? `: ${x.effect}` : ''}${x.caution ? ` (주의: ${x.caution})` : ''}`).join('\n') || (a.caution ? `주의: ${a.caution}` : ''),
     dayText(a.date) ? `${dayText(a.date)}에 물었습니다.` : '',
   ].filter(Boolean).join('\n\n')
   const path = steps(b).map(s => `${STEP_ICON[s.state]} ${s.n}. ${s.name}${s.tag ? ` (${s.tag})` : ''}`)
@@ -683,7 +711,7 @@ export function summaryText(b: Board): string {
 /** 글을 받는 대화가 도는 곳. 골을 다시 시작하는 방법이 다르다 */
 export type Host = 'claude' | 'codex' | 'other'
 
-/** 화면에서 누른 것. on은 누를 때 화면에 보이던 글이다. 그사이 기록이 바뀌어 다른 것을 가리키게 됐으면 보내지 않는다 */
+/** 화면에서 누른 것. on은 누를 때 화면에 보이던 것이다(부탁은 face, 그 밖에는 글). 그사이 기록이 바뀌어 다른 것을 가리키게 됐으면 보내지 않는다 */
 export type Order =
   | { kind: 'answer'; picks: { n: number; id: string; label: string; on?: string }[] }
   | { kind: 'still'; n?: number; id?: string }
@@ -694,15 +722,26 @@ export type Order =
 /** text: 보낼 글 · label: 화면에 남길 이름 · asks: 이 글로 답한 부탁 번호 · task: 이 글이 붙은 작업 · about: 이 글이 다루는 부탁의 지금 모습(번호가 비면 기록 전체) */
 export type Letter = { text: string; label: string; asks: string[]; task: string; about: { id: string; was: string }[] }
 
+// 부탁이 화면에 보인 모습: 질문, 답과 고르면 생기는 일, 주의. 이 가운데 하나라도 달라지면 골라 둔 답을 버리고, 이미 눌렀으면 보내지 않는다
+export const face = (a: Ask): string => JSON.stringify([a.text, a.answers, a.unsure])
+
 const snap = (a: Ask) => ({ id: a.id, was: JSON.stringify(a) })
 const snapAll = (b: Board) => ({ id: '', was: JSON.stringify(records(b)) })
 
-// 받은 쪽이 이 글을 다뤘는가: 부탁이 풀렸거나, 왜 아직인지 적혀 글이 달라졌다. 부탁이 잠시 안 보이는 것(기록을 다시 쓰는 중)은 다룬 것이 아니다
-export function handled(b: Board, about: Letter['about']): boolean {
+// 받은 쪽이 이 글을 다뤘는가: 부탁이 풀렸거나, 왜 아직인지 적혀 글이 달라졌다. 부탁이 잠시 안 보이는 것(기록을 다시 쓰는 중)은 다룬 것이 아니다.
+// started: 글이 전해졌는가. 아직 차례를 기다리는 글이면, 달라진 것은 하던 일이 부탁을 다듬은 것이므로 풀린 것만 센다
+export function handled(b: Board, about: Letter['about'], started = true): boolean {
   return about.length > 0 && !b.blank && about.every(p => (p.id
-    ? b.asks.some(a => a.id === p.id) && !b.asks.some(a => a.id === p.id && JSON.stringify(a) === p.was)
-    : JSON.stringify(records(b)) !== p.was))
+    ? b.asks.some(a => a.id === p.id) && !b.asks.some(a => a.id === p.id && (started ? JSON.stringify(a) === p.was : a.open))
+    : started && JSON.stringify(records(b)) !== p.was))
 }
+
+// 기다리던 글이 전해진 때의 모습. 그 뒤에 달라진 것부터 받은 쪽이 다룬 것으로 본다
+export const reshot = (b: Board, about: Letter['about']): Letter['about'] => about.map(p => {
+  if (!p.id) return snapAll(b)
+  const a = b.asks.find(x => x.id === p.id && x.open)
+  return a ? snap(a) : p
+})
 
 function resumeLine(b: Board, host: Host): string {
   if (host === 'other' || !b.goalCommand) return '남은 작업이 있으면 PLAN.md의 다음 작업부터 이어서 해 주세요.'
@@ -734,7 +773,7 @@ export function compose(b: Board, o: Order, host: Host): Letter | { error: strin
     if (picks.length === 0) return { error: '고른 답이 없습니다.' }
     if (picks.some(p => !p.a)) return { error: '그사이 풀린 부탁이 있어 보내지 않았습니다. 화면을 다시 보고 골라 주세요.' }
     if (picks.some(p => !p.a!.answers.some(x => x.label === p.label))) return { error: '그사이 고를 수 있는 답이 바뀌어 보내지 않았습니다. 화면을 다시 보고 골라 주세요.' }
-    if (picks.some((p, i) => (o.picks[i]!.on ?? p.a!.text) !== p.a!.text)) return { error: '그사이 부탁이 바뀌어 보내지 않았습니다. 화면을 다시 보고 골라 주세요.' }
+    if (picks.some((p, i) => (o.picks[i]!.on ?? face(p.a!)) !== face(p.a!))) return { error: '그사이 부탁이 바뀌어 보내지 않았습니다. 화면을 다시 보고 골라 주세요.' }
     const said = (p: (typeof picks)[number]) => { const x = p.a!.answers.find(y => y.label === p.label)!; return x.effect ? `${x.label} (${x.effect})` : x.label }
     return {
       text: [
@@ -884,7 +923,7 @@ export function parseLoop(text: string): Loop | null {
   if (!status && !last) return null
   // 마지막 회차의 판정이 상태 줄보다 새 기록이다. 질문 뒤로 회차가 더 나갔으면 그 질문은 지나갔다
   const asked = last ? gateOf(last.verdict) : null
-  const over = /^(?:done|완료)/i.test(last?.verdict ?? '')
+  const over = /^(?:done|완료)\s*(?:$|[.,(:：·—–-])/i.test(last?.verdict ?? '') // "완료 조건 미달"은 완료가 아니다
   if (!status || (status === 'gate_pending' && last?.verdict && asked === null)) status = asked !== null ? 'gate_pending' : over ? 'done' : 'active'
   if (status === 'active' && over) status = 'done' // 마지막 회차를 완료로 판정하고 머리말만 안 고친 경우
   return {

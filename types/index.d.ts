@@ -63,6 +63,8 @@ export type Ask = {
   /** 직접 해야 하는 일이면 어디서 무엇을 하는지 */
   how: string
   answers: Answer[]
+  /** 주의 칸에 적힌 글 그대로. "없음"이면 '' */
+  caution: string
   /** 주의 칸이 아예 없는 부탁. 위험한 답인지 알 수 없으므로 어떤 답이든 보내기 전에 한 번 더 확인한다 */
   unsure: boolean
 }

@@ -124,7 +124,7 @@ El comando también devuelve un resumen en texto, así que sirve donde no se pue
 
 ## Requisitos
 
-- [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.287+** (mods), en la terminal o en la pestaña Code de la app de escritorio
+- [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.295+** (mods), en la terminal o en la pestaña Code de la app de escritorio
 - En la terminal, el panel se acopla junto a la conversación en `/tui fullscreen` con 110+ columnas; si no, se abre sobre el prompt
 - En los hosts que no dibujan paneles (Paseo, `claude -p`, el chat de VS Code, sesiones en la nube) `/playmaker` responde con un resumen en texto, y `/playmaker web` sirve el mismo tablero como página web local (solo 127.0.0.1, se actualiza cada 2 segundos, requiere Node 22.18+)
 - **Paseo:** playmaker detecta que se ejecuta en Paseo, arranca el tablero web cuando hay un objetivo en curso y lo abre como pestaña del navegador de Paseo (la reutiliza después; basta con moverla una vez a una división a la derecha). Las respuestas van a la sesión que abrió el tablero; pulsa **받는 곳** (destinatario) para elegir otra

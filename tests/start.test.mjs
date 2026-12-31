@@ -3,7 +3,7 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -16,12 +16,23 @@ function place(name = 'goal', env = {}) {
   mkdirSync(goal)
   writeFileSync(join(goal, 'PLAN.md'), '# PLAN\n\n## 마일스톤 1: 시험\n- [ ] M1-T1: 첫 작업\n')
   writeFileSync(join(goal, 'PROGRESS.md'), '# PROGRESS\n')
-  writeFileSync(paseo, `#!/bin/sh\n[ "$1" = ls ] && printf '[{"id":"a1","shortId":"a1","name":"첫 세션","provider":"claude/x","status":"idle","cwd":"${tmp}"},{"id":"a2","shortId":"a2","name":"둘째 세션","provider":"claude/x","status":"idle","cwd":"${tmp}"}]'\n`)
+  writeFileSync(paseo, `#!/bin/sh\n[ "$1" = ls ] || exit 0\nprintf '[{"id":"a1","shortId":"a1","name":"첫 세션","provider":"claude/x","status":"idle","cwd":"${tmp}"},{"id":"a2","shortId":"a2","name":"둘째 세션","provider":"claude/x","status":"idle","cwd":"${tmp}"}]'\n`)
   chmodSync(paseo, 0o755)
   const urls = new Set(), more = { ...env }
-  const start = (...agent) => new Promise(ok => execFile('sh', [`${ROOT}/web/start.sh`, goal, ROOT, 'k', ...agent], { env: { ...process.env, TMPDIR: tmp, ...more } }, (_e, out) => {
+  const from = (root, ...agent) => new Promise(ok => execFile('sh', [`${root}/web/start.sh`, goal, root, 'k', ...agent], { env: { ...process.env, TMPDIR: tmp, ...more } }, (_e, out) => {
     const m = out.match(/URL (\S+) (\w+)/); if (m) urls.add(m[1]); ok({ out, url: m?.[1], how: m?.[2] })
   }))
+  const start = (...agent) => from(ROOT, ...agent)
+  // 판만 다른 플러그인 사본
+  const version = v => {
+    const root = join(tmp, `v${v}`)
+    for (const d of ['web', 'hooks', 'types', 'assets', '.claude-plugin/plugin.json']) cpSync(join(ROOT, d), join(root, d), { recursive: true })
+    const file = join(root, '.claude-plugin/plugin.json')
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/"version": *"[^"]*"/, `"version": "${v}"`))
+    return root
+  }
+  const token = () => readFileSync(join(tmp, 'playmaker-web-k.url.token'), 'utf8')
+  const post = async (url, path, v) => (await fetch(url + path, { method: 'POST', headers: { 'x-playmaker-token': token() }, body: JSON.stringify(v) })).json()
   const stop = async () => {
     const token = existsSync(join(tmp, 'playmaker-web-k.url.token')) ? readFileSync(join(tmp, 'playmaker-web-k.url.token'), 'utf8') : ''
     for (const u of urls) await fetch(u + 'api/quit', { method: 'POST', headers: { 'x-playmaker-token': token }, body: '{}' }).catch(() => {})
@@ -37,7 +48,7 @@ function place(name = 'goal', env = {}) {
     const over = () => kid.exitCode !== null || kid.signalCode !== null
     return { kid, url: readFileSync(join(tmp, 'playmaker-web-k.url'), 'utf8'), stopped: async () => { for (let i = 0; i < 40 && !over(); i++) await wait(50); return over() } }
   }
-  return { tmp, goal, paseo, start, stop, standIn, env: more, session: (id, mode = 'explicit') => [id, paseo, tmp, mode] }
+  return { tmp, goal, paseo, start, from, version, post, stop, standIn, env: more, session: (id, mode = 'explicit') => [id, paseo, tmp, mode] }
 }
 
 describe('start.sh', { concurrency: 8 }, () => {
@@ -70,7 +81,7 @@ describe('start.sh', { concurrency: 8 }, () => {
       const p = place(name, env), old = await p.standIn(p.goal)
       try {
         const up = p.start()
-        for (let i = 0; i < 100 && !existsSync(join(p.tmp, 'at-stop')); i++) await wait(20)
+        for (let i = 0; i < 600 && !existsSync(join(p.tmp, 'at-stop')); i++) await wait(20)
         const news = readdirSync(p.tmp).filter(f => /\.url(?:\.new\.\d+)?$/.test(f)).map(f => readFileSync(join(p.tmp, f), 'utf8'))
         const a = await up
         assert.equal(a.how, 'started'); assert.notEqual(a.url, old.url)
@@ -78,6 +89,36 @@ describe('start.sh', { concurrency: 8 }, () => {
         assert.ok(await old.stopped(), `옛 서버가 꺼졌다: ${name}`)
       } finally { old.kid.kill(); await p.stop() }
     }
+  })
+
+  test('답을 기다리는 보드는 새 판이 와도 바꾸지 않고, 끝난 뒤에 바꾼다. 옛 판의 대화가 새 판의 보드를 되돌리지도 않는다', async () => {
+    const p = place()
+    writeFileSync(join(p.goal, 'PROGRESS.md'), '# PROGRESS\n\n## 부탁\n\n- [!] Q1 · M1-T1 · 2026-12-30\n  - 부탁: 쓸까요?\n  - 답: 네 | 아니요\n  - 주의: 없음\n')
+    try {
+      const [one, two] = [p.version('0.4.0'), p.version('0.4.1')]
+      const a = await p.from(one, ...p.session('a1'))
+      assert.equal((await p.post(a.url, 'api/send', { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '네' }] })).ok, true)
+      const b = await p.from(two, ...p.session('a1', 'auto'))
+      assert.deepEqual([b.how, b.url], ['reused', a.url])
+      assert.ok((await (await fetch(a.url + 'api/board')).json()).lock, '답을 보낸 것을 잊지 않았다')
+      await p.post(a.url, 'api/unlock', {})
+      const c = await p.from(two, ...p.session('a1', 'auto'))
+      assert.deepEqual([c.how, (await health(c.url)).v], ['started', '0.4.1'])
+      const d = await p.from(one, ...p.session('a1'))
+      assert.deepEqual([d.how, d.url], ['reused', c.url])
+    } finally { await p.stop() }
+  })
+
+  test('새 판으로 바꿀 때: 저절로 켜진 것이면 글을 받던 대화를 이어받고, /playmaker로 켠 것이면 그 대화로 옮긴다', async () => {
+    const p = place()
+    try {
+      const to = async url => (await (await fetch(url + 'api/board')).json()).link.name
+      await p.from(p.version('0.4.0'), ...p.session('a1'))
+      const b = await p.from(p.version('0.4.1'), ...p.session('a2', 'auto'))
+      assert.deepEqual([b.how, await to(b.url)], ['started', '첫 세션'])
+      const c = await p.from(p.version('0.4.2'), ...p.session('a2'))
+      assert.deepEqual([c.how, await to(c.url)], ['started', '둘째 세션'])
+    } finally { await p.stop() }
   })
 
   test('새 서버가 못 뜨면 옛 주소를 잃지 않고, 다음에 제대로 뜰 때 옛 서버를 끈다', async () => {

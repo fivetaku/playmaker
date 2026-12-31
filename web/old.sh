@@ -6,7 +6,8 @@ need_node() {
   node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)' || { echo "ERR Node 22.18 이상이 필요합니다 (지금 $(node -v))"; exit 1; }
 }
 
-# look <골 폴더> <플러그인 루트> <주소 파일>: U 주소 · T 토큰 · H 상태 · MINE 이 골의 서버 · SAME 그중 이 판의 서버
+# look <골 폴더> <플러그인 루트> <주소 파일>: U 주소 · T 토큰 · H 상태 · MINE 이 골의 서버 · SAME 그중 그대로 쓸 서버.
+# 이 판이거나 더 새 판이면 그대로 쓴다(판이 다른 두 대화가 번갈아 바꿔치우지 않게). 답을 건네는 중이거나 기다리는 보드도 바꾸지 않는다(바꾸면 답을 보낸 것을 잊어 같은 부탁에 또 답하게 된다)
 look() {
   U=""; T=""; H=""; MINE=""; SAME=""
   [ -s "$3" ] || return 0
@@ -15,7 +16,8 @@ look() {
   health '"app":"playmaker"' && health "\"dir\":\"$(printf %s "$1" | sed 's/[\\"]/\\&/g')\"" || return 0
   MINE=1
   V=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$2/.claude-plugin/plugin.json" | head -1)
-  health "\"v\":\"$V\"" && SAME=1
+  W=$(printf '%s' "$H" | sed -n 's/.*"v":"\([^"]*\)".*/\1/p')
+  { health '"busy":true' || awk -v a="$W" -v b="$V" 'BEGIN { split(a, x, "."); split(b, y, "."); for (i = 1; i < 4; i++) if (x[i] + 0 != y[i] + 0) exit x[i] + 0 < y[i] + 0 }'; } && SAME=1
   return 0
 }
 

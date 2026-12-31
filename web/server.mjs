@@ -2,15 +2,15 @@
 // playmaker 웹 보드 — 화면을 그리지 않는 호스트(Paseo 등)용 실시간 화면.
 // 의존성 없음. 127.0.0.1에만 열고, 시작할 때 받은 골 폴더 하나의 기록(PLAN.md·PROGRESS.md·VALIDATION.md·acceptance.json·goal-command.md)과
 // 그 골의 LOOP.md만 읽는다(쓰지 않는다).
-// 사용: node server.mjs --dir <골 폴더> [--port 4777] [--port-file <경로>] [--paseo <paseo CLI> --project <에이전트 cwd> --agent <ID>]
+// 사용: node server.mjs --dir <골 폴더> [--port 4777] [--port-file <경로>] [--saved <주소를 적어 둘 경로>] [--paseo <paseo CLI> --project <에이전트 cwd> --agent <켠 세션 ID> --link <글을 받을 대화 ID>]
 // Codex: --codex <codex CLI> --thread <Codex 스레드 ID> 를 주면 보내는 글을 `codex queue --thread <ID> --message <text>`로 넣는다.
 import { createServer } from 'node:http'
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { acceptanceLine, actionsFor, askNo, commonCaution, compose, dayText, farLine, handled, loopFor, loopInfo, looks, musts, notes, nudge, readBoard, records, restLine, steps, summaryLine, warnings, whyConfirm, youLine } from '../hooks/parse.ts'
+import { acceptanceLine, actionsFor, askNo, commonCaution, compose, dayText, face, farLine, handled, loopFor, loopInfo, looks, musts, notes, nudge, readBoard, records, restLine, steps, summaryLine, warnings, whyConfirm, youLine } from '../hooks/parse.ts'
 
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith('--') ? [...acc, [a.slice(2), all[i + 1]]] : acc), []),
@@ -30,7 +30,7 @@ const IDLE_MS = 6 * 3600 * 1000 // 6시간 아무도 안 보면 스스로 종료
 const MAX_TEXT = 20_000 // 직접 쓴 글의 한도. 넘으면 자르지 않고 알린다
 let lastHit = Date.now()
 let port = Number(args.port ?? 4777)
-let link = args.agent ? { agentId: args.agent, by: 'start' } : null
+let link = args.link || args.agent ? { agentId: args.link || args.agent, by: 'start' } : null
 const fromClaude = new Set(args.agent ? [args.agent] : []) // 이 서버를 켜거나 이어받은 Claude Code 세션
 const sent = [] // 보낸 글 기록 (최근 30건, 메모리에만)
 
@@ -73,7 +73,7 @@ function view(b, told) {
     nudges: [nudge(b, false), nudge(b, true)], // 받는 대화가 쉬고 있을 때 쓰는 말: 방금까지 일했을 때, 한동안 그대로일 때
     steps: steps(b, told),
     records: records(b),
-    openAsks: b.asks.flatMap((a, n) => (a.open ? [{ ...a, n, no: askNo(b, a), day: dayText(a.date), common: commonCaution(a), answers: a.answers.map(x => ({ ...x, confirm: whyConfirm(a, x.label) })) }] : [])),
+    openAsks: b.asks.flatMap((a, n) => (a.open ? [{ ...a, n, no: askNo(b, a), day: dayText(a.date), common: commonCaution(a), on: face(a), answers: a.answers.map(x => ({ ...x, confirm: whyConfirm(a, x.label) })) }] : [])),
     musts: musts(b).map(check),
     looks: looks(b).map(check),
     warnings: warnings(b),
@@ -96,7 +96,7 @@ function plain(e, otherwise) {
 
 // late: 시간이 다 돼 멈춘 명령. 일이 됐는지는 알 수 없다
 const run = (cmd, argv, ms = 8000, env = process.env) => new Promise((ok, fail) =>
-  execFile(cmd, argv, { timeout: ms, maxBuffer: 8 << 20, env }, (e, out, err) => (e ? fail(Object.assign(new Error(String(err || e.message).trim().slice(0, 300)), { late: !!e.killed })) : ok(out))))
+  execFile(cmd, argv, { timeout: ms, maxBuffer: 8 << 20, env }, (e, out, err) => (e ? fail(Object.assign(new Error(String(err || e.message).trim().slice(0, 300)), { late: !!e.killed, err: String(err) })) : ok(out))))
 
 // 골을 다시 시작하는 방법은 받는 세션에 따라 다르다
 const hostOf = a => (fromClaude.has(a.id) ? 'claude'
@@ -121,7 +121,7 @@ async function readAgents() {
     const all = JSON.parse(await run(PASEO, ['ls', '--json']))
     const home = homedir()
     const mine = all.filter(a => {
-      if (linked(a)) return true // 연결된 대화는 다른 폴더에 있거나 한 시간 쉬어 닫혀도 그대로 둔다. 글을 보내면 Paseo가 다시 깨운다
+      if (linked(a) || a.id === lock?.agent) return true // 연결된 대화와 답을 기다리는 대화는 다른 폴더에 있거나 한 시간 쉬어 닫혀도 그대로 둔다. 글을 보내면 Paseo가 다시 깨운다
       if (a.status === 'closed') return false
       const cwd = resolve(String(a.cwd ?? '').replace(/^~(?=\/|$)/, home))
       return PROJECT ? cwd === PROJECT : DIR === cwd || DIR.startsWith(cwd + '/')
@@ -152,7 +152,8 @@ function setLink(agentId, mode) {
 // ── 보낸 뒤 잠금 ─────────────
 // 보낸 글의 답이 끝날 때까지 새로 보내지 않는다(반대 지시가 이어서 들어가는 것 방지).
 // "끝났다"고 말하는 것은 끝난 것을 본 때뿐이다: 보낸 부탁이 기록에서 풀렸거나(settled) 아직인 까닭이 적혔거나(checked), 세션이 일하다 멈춘 것을 보았을 때(ended·failed).
-// 알 수 없으면(Codex, 이미 일하던 세션에 끼워 넣은 질문) 답을 보낸 것은 계속 잠그고, 묻기만 한 것은 1분 뒤 풀되 끝났다고 말하지 않는다(unknown).
+// 알 수 없으면(Codex, 이미 일하던 세션에 끼워 넣은 질문, 건너갔는지 확인하지 못한 답) 답을 보낸 것은 계속 잠그고, 묻기만 한 것은 1분 뒤 풀되 끝났다고 말하지 않는다(unknown).
+// 일하던 대화가 닫혔으면(Paseo가 다시 켜짐) 답을 마쳤는지 알 수 없다(closed).
 const WAIT_MS = Number(args['wait-ms'] ?? 60_000)
 let lock = null
 let ended = null
@@ -164,20 +165,22 @@ function release(how) {
 
 function checkLock(b, list) {
   if (!lock || lock.sending) return
-  const waited = Date.now() - lock.at
+  const waited = Date.now() - lock.from // 건네는 데 걸린 시간은 빼고 센다
   if (handled(b, lock.about)) return release(b.asks.some(a => a.open && lock.about.some(p => p.id === a.id)) ? 'checked' : 'settled')
   if (CODEX_ON) { if (!lock.picks.length && waited > WAIT_MS) release('unknown'); return }
   const a = list.find(x => x.id === lock.agent)
   if (!a) { if (!agentsCache.failed) release('gone'); return }
-  if (a.status === 'running' || a.status === 'initializing') {
+  if (a.status === 'initializing') return // 깨어나는 중이다. 아직 일한 것이 아니다
+  if (a.status === 'running') {
     lock.seen = true
     if (lock.wasRunning && !lock.picks.length && waited > WAIT_MS) release('unknown')
     return
   }
-  // 4초 간격 사이에 시작하고 끝난 짧은 답: 이 글이 도착한 뒤에 세션이 움직였고, 보낸 지 5초 넘어 읽은 목록에서 쉬고 있다
-  const quick = a.saidAt >= lock.at - 5000 && a.movedAt > a.saidAt && agentsCache.at - lock.at > 5000
-  if (lock.seen || quick) return release(a.status === 'error' ? 'failed' : 'ended')
-  if (waited > WAIT_MS) release('unknown')
+  // 4초 간격 사이에 시작하고 끝난 짧은 답: 이 글이 도착한 뒤에 세션이 움직였고, 보낸 지 5초 넘어 읽은 목록에서 쉬고 있다.
+  // 건너갔는지 모르는 답이나 닫혀 있는 대화는 깨어나는 중일 수 있으므로 이렇게 짐작하지 않는다
+  const quick = !lock.unsure && a.status !== 'closed' && a.saidAt >= lock.at - 5000 && a.movedAt > a.saidAt && agentsCache.at - lock.at > 5000
+  if (lock.seen || quick) return release(a.status === 'error' ? 'failed' : a.status === 'closed' ? 'closed' : 'ended')
+  if (waited > WAIT_MS && !(lock.unsure && lock.picks.length)) release('unknown')
 }
 
 const SEND_MS = Number(args['send-ms'] ?? 60_000) // Paseo는 받는 대화가 일을 시작해야 돌아온다. 쉬던 대화를 깨우면 십몇 초가 걸리기도 한다
@@ -190,7 +193,7 @@ async function deliver(to, text) {
   try {
     return await run(PASEO, [...argv, '--behavior', 'steer'], SEND_MS, person)
   } catch (e) {
-    if (!/unknown option/i.test(e.message)) throw e
+    if (e.late || !/unknown option/i.test(e.err)) throw e
     return run(PASEO, argv, SEND_MS) // --behavior가 없는 옛 Paseo
   }
 }
@@ -204,7 +207,7 @@ async function send(order) {
   const made = compose(board(), order, info.link.host)
   if ('error' in made) throw say(made.error)
   wait()
-  lock = { label: made.label, to: info.link.name, agent: info.link.id, at: Date.now(), picks: order.kind === 'answer' ? order.picks.map(p => ({ id: p.id, label: p.label })) : [], about: made.about, wasRunning: info.link.status === 'running', seen: false, sending: true, unsure: false }
+  lock = { label: made.label, to: info.link.name, agent: info.link.id, at: Date.now(), from: Date.now(), picks: order.kind === 'answer' ? order.picks.map(p => ({ id: p.id, label: p.label })) : [], about: made.about, wasRunning: info.link.status === 'running', seen: false, sending: true, unsure: false }
   try { await deliver(info.link, made.text) } catch (e) {
     plain(e)
     // 시간이 다 돼 멈춘 것이면 이미 건너갔을 수 있다. 잠금을 두고, 받는 대화를 먼저 보게 한다
@@ -212,11 +215,13 @@ async function send(order) {
     lock.unsure = true
   }
   lock.sending = false
+  lock.from = Date.now()
+  const { unsure } = lock
   ended = null
   watchClosely()
   sent.unshift({ at: lock.at, to: info.link.name, task: made.task, label: made.label, note: order.kind === 'task' && order.act === undefined ? order.text : '' })
   sent.length = Math.min(sent.length, 30)
-  return info.link
+  return { to: info.link.name, unsure }
 }
 
 // 아직 보내는 중이면 잠긴 것으로 알리지 않는다. 화면이 "보냈습니다"라고 먼저 말하지 않게
@@ -262,7 +267,7 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? '/', 'http://x')
     if (!local(String(req.headers.host ?? ''))) { res.writeHead(302, { location: `http://127.0.0.1:${port}/` }); return res.end() }
-    if (url.pathname === '/api/health') return json(res, 200, { ok: true, app: 'playmaker', v: VERSION, host: HOST, thread: THREAD, dir: DIR })
+    if (url.pathname === '/api/health') return json(res, 200, { ok: true, app: 'playmaker', v: VERSION, host: HOST, thread: THREAD, dir: DIR, busy: !!lock }) // busy: 답을 건네는 중이거나 기다리는 중. 이때는 새 판이 떠도 바꾸지 않는다
     if (url.pathname === '/api/board') {
       try {
         const b = board()
@@ -275,13 +280,13 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && ['/api/link', '/api/send', '/api/compose', '/api/unlock', '/api/quit'].includes(url.pathname)) {
       if (!allowed(req)) return json(res, 403, { error: '보드가 새로 켜졌습니다. 이 탭을 새로 고침해 주세요' })
       const v = await body(req)
-      if (url.pathname === '/api/quit') { json(res, 200, { ok: true }); setTimeout(() => process.exit(0), 50); return }
+      if (url.pathname === '/api/quit') { json(res, 200, { ok: true }); const bye = () => (lock?.sending ? setTimeout(bye, 100) : process.exit(0)); setTimeout(bye, 50); return } // 건네는 중이면 화면이 결과를 받은 뒤에 꺼진다
       if (url.pathname === '/api/unlock') { if (lock && !lock.sending) release('user'); return json(res, 200, { ok: true }) }
       if (url.pathname === '/api/link') { watchClosely(); await agents(); setLink(String(v.agentId ?? ''), v.mode === 'auto' ? 'auto' : v.mode === 'explicit' ? 'explicit' : 'user'); return json(res, 200, await linkInfo()) }
       if (typeof v.text === 'string' && v.text.length > MAX_TEXT) return json(res, 200, { error: `글이 너무 길어 보내지 않았습니다(${v.text.length.toLocaleString()}자). ${MAX_TEXT.toLocaleString()}자까지 보낼 수 있으니 나눠서 보내 주세요.` })
       try {
         const order = orderOf(v)
-        if (url.pathname === '/api/send') { const to = await send(order); return json(res, 200, { ok: true, to: to.name }) }
+        if (url.pathname === '/api/send') return json(res, 200, { ok: true, ...(await send(order)) })
         const made = compose(board(), order, (await linkInfo()).link?.host ?? (CODEX_ON ? 'codex' : 'claude')) // 보내지 않고 글만: 연결된 대화가 없을 때 복사용
         return json(res, 200, 'error' in made ? made : { text: made.text })
       } catch (e) { return json(res, 200, { error: plain(e, '보내지 못했습니다. 잠시 뒤 다시 눌러 주세요.') }) }
@@ -316,4 +321,8 @@ server.on('listening', () => {
   console.log(`PLAYMAKER_URL ${u} dir=${DIR}`)
 })
 server.listen(port, '127.0.0.1')
-setInterval(() => { if (Date.now() - lastHit > IDLE_MS) process.exit(0) }, 60_000).unref()
+// macOS는 사흘 동안 손대지 않은 임시 파일을 지운다. 며칠째 답을 기다리는 보드의 주소가 지워지면 다음에 켤 때 보드가 하나 더 생기므로, 떠 있는 동안 새것으로 유지한다
+function keepAddress() {
+  try { if (readFileSync(args.saved, 'utf8') === `http://127.0.0.1:${port}/`) for (const f of [args.saved, `${args.saved}.token`]) utimesSync(f, new Date(), new Date()) } catch { /* 다음 번에 다시 */ }
+}
+setInterval(() => { if (Date.now() - lastHit > IDLE_MS) process.exit(0); if (args.saved) keepAddress() }, Number(args['tick-ms'] ?? 60_000)).unref()

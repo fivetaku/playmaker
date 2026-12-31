@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 import type { Ask, Board, Check, Loop, Milestone, Pending, Task, TaskState } from '../types'
-import { about, acceptanceLine, actionsFor, askNo, commonCaution, compose, counts, dayText, farLine, handled, loopFor, loopInfo, looks, musts, normalize, noteLine, notes, nudge, openAsks, readBoard, records, restLine, steps, summaryLine, summaryText, taskId, warnings, whyConfirm, youLine } from './parse'
+import { about, acceptanceLine, actionsFor, askNo, commonCaution, compose, counts, dayText, face, farLine, handled, loopFor, loopInfo, looks, musts, normalize, noteLine, notes, nudge, openAsks, readBoard, records, reshot, restLine, steps, summaryLine, summaryText, taskId, warnings, whyConfirm, youLine } from './parse'
 import type { Order, Step } from './parse'
 
 const PANE = 'playmaker'
@@ -11,6 +11,7 @@ const MAX_DIRS = 150 // 세션 시작 지연 방지: 탐색 폴더 수 상한
 const ACTIVE_MS = 7 * 24 * 3600 * 1000
 const POLL_MS = 3000
 const STALE_MS = 10 * 60_000 // 기록이 이만큼 그대로이고 이 세션도 쉬고 있으면 멈춰 있을 수 있다고 알린다
+const AGAIN_MS = 400 // 이보다 빨리 이어진 누름은 두 번 누르기로 보고 버린다
 const LOOSE_MS = 60_000 // 돌고 있는 턴에 끼워 넣은 질문은 답이 끝난 때를 알 수 없어 1분 뒤 잠금만 푼다
 const WIDE = 72 // 작업판: 이 폭 이상이면 상태 3열, 미만이면 세로 쌓기
 const WIDE_GLANCE = 100 // 한눈에: 이 폭 이상이면 단계 길을 오른쪽에 둔다
@@ -32,10 +33,12 @@ const pending = atom({ plugin: 'playmaker', key: 'pending' } as const, null as P
 const working = atom({ plugin: 'playmaker', key: 'working' } as const, false) // 이 세션이 지금 일하는 중인가
 
 let running: string | null = null // 지금 도는 본 대화 턴
+let from = '' // 그 턴을 시작한 것이 이 화면에서 보낸 글이면 그 글의 골 폴더
+let home: { dir: string; show: boolean } | null = null // 지금 보드의 골. /clear나 /resume으로 대화가 바뀌면 보드 상태가 비므로 이것으로 다시 연다
 const squash = (s: string) => s.replace(/\s+/g, ' ').trim()
 
-// 골마다 부탁 번호가 Q1부터라 폴더를 함께 적는다. 질문 글이 바뀌면 다른 부탁으로 보고 골라 둔 답을 버린다
-const askKey = (b: Board, a: Ask) => `${b.dir}#${a.id}#${a.text}`
+// 골마다 부탁 번호가 Q1부터라 폴더를 함께 적는다. 질문이나 답이 바뀌면 다른 부탁으로 보고 골라 둔 답을 버린다
+const askKey = (b: Board, a: Ask) => `${b.dir}#${a.id}#${face(a)}`
 type Pick = { a: Ask; label: string; why: string }
 // 지금 고른 답. 그사이 풀렸거나 답이 바뀐 부탁은 빠진다
 const chosen = (b: Board, p: Record<string, string>): Pick[] => openAsks(b).flatMap(a => {
@@ -95,7 +98,7 @@ async function sendAnswers($: any) {
   const said = Object.fromEntries(got.map(x => [askKey(b, x.a), x.label]))
   // 보내는 답은 먼저 비운다. submit은 그 글의 차례가 와야 돌아오므로, 기다렸다 비우면 그사이 다른 답을 보낼 때 같은 답이 또 간다
   await update($, picks, p => Object.fromEntries(Object.entries(p).filter(([k]) => !(k in said))))
-  const ok = await sendOrder($, { kind: 'answer', picks: got.map(x => ({ n: b.asks.indexOf(x.a), id: x.a.id, label: x.label, on: x.a.text })) }, said)
+  const ok = await sendOrder($, { kind: 'answer', picks: got.map(x => ({ n: b.asks.indexOf(x.a), id: x.a.id, label: x.label, on: face(x.a) })) }, said)
   if (!ok) await update($, picks, p => ({ ...said, ...p }))
 }
 
@@ -106,9 +109,14 @@ const refOf = (m: Milestone, i: number): string => { const id = m.tasks[i]?.id; 
 // 순서로 가리킨 카드는 펼칠 때와 글이 같은지도 본다
 async function sendTask($: any, ms: string, ref: string, more: { act?: number; text?: string }): Promise<boolean> {
   const byOrder = ref.startsWith('#')
+  const at = (b: Board) => (byOrder ? Number(ref.slice(1)) : b.milestones.find(x => x.id === ms)?.tasks.findIndex(t => t.id === ref) ?? -1)
   const card = await read($, selected)
   const words = byOrder && card?.key === `${ms}:${ref}` ? { on: card.on } : {}
-  return sendOrder($, b => ({ kind: 'task', ms, i: byOrder ? Number(ref.slice(1)) : b.milestones.find(x => x.id === ms)?.tasks.findIndex(t => t.id === ref) ?? -1, ...words, ...more }))
+  // 누른 버튼의 이름은 지금 화면에 그려진 보드에서 읽는다. 그사이 작업 상태가 바뀌어 그 자리가 다른 행동이 됐으면 보내지 않는다
+  const drawn = await read($, board)
+  const state = drawn?.milestones.find(x => x.id === ms)?.tasks[at(drawn)]?.state
+  const said = drawn && state && more.act !== undefined ? { label: actionsFor(drawn, state)[more.act]?.[0] ?? '' } : {}
+  return sendOrder($, b => ({ kind: 'task', ms, i: at(b), ...words, ...said, ...more }))
 }
 
 // PLAYMAKER_AUTO_OPEN=0이면 세션 시작 때 보드를 자동으로 열지 않는다(/playmaker로는 그대로 열린다). 기본은 켜짐
@@ -130,8 +138,8 @@ async function touchedAt($: any, dir: string): Promise<number> {
   return Math.max(a.mtimeMs, b.mtimeMs)
 }
 
-// 작업 폴더 → 하위 2단계까지, 이름순(결정론적)으로 탐색. 가장 최근에 바뀐 골 폴더를 고른다
-async function findGoalDir($: any, base: string): Promise<string | null> {
+// 작업 폴더 → 하위 2단계까지, 이름순(결정론적)으로 탐색. 최근에 바뀐 골 폴더부터 돌려준다. also: 찾는 범위 밖에 있어도 넣을 폴더
+async function goalDirs($: any, base: string, also = ''): Promise<string[]> {
   const found: { dir: string; at: number }[] = []
   let seen = 0
   const visit = async (dir: string, depth: number) => {
@@ -152,8 +160,8 @@ async function findGoalDir($: any, base: string): Promise<string | null> {
     }
   }
   await visit(base, 0)
-  found.sort((a, b) => b.at - a.at || a.dir.localeCompare(b.dir))
-  return found[0]?.dir ?? null
+  if (also && !found.some(x => x.dir === also) && (await isGoalDir($, also))) found.push({ dir: also, at: await touchedAt($, also).catch(() => 0) })
+  return found.sort((a, b) => b.at - a.at || a.dir.localeCompare(b.dir)).map(x => x.dir)
 }
 
 // insane-loop 저널 후보: 골 폴더 → 위로 2단계
@@ -198,6 +206,7 @@ async function refresh($: any, dir: string, show?: boolean): Promise<Board> {
   const prev = await read($, board)
   const next = { ...parsed, active, touched, stale: age > STALE_MS, show: show ?? (prev?.dir === dir ? prev.show : active) }
   await update($, board, () => next)
+  home = { dir, show: !!next.show }
   if (prev && prev.dir !== dir) { // 다른 골로 옮겼으면 앞 골에서 펼쳐 둔 것은 접는다
     await update($, selected, () => null)
     await update($, care, () => false)
@@ -205,7 +214,7 @@ async function refresh($: any, dir: string, show?: boolean): Promise<Board> {
   }
   // 보낸 부탁을 받은 쪽이 다뤘으면 턴이 이어지고 있어도(골이 다시 돌아도) 남은 부탁에 답할 수 있게 한다
   const p = await read($, pending)
-  if (p?.dir === dir && handled(next, p.about)) await update($, pending, () => null)
+  if (p?.dir === dir && handled(next, p.about, !!p.turnId)) await update($, pending, () => null)
   return next
 }
 
@@ -218,13 +227,21 @@ async function locate($: any, arg: string): Promise<string | null> {
     const dir = path.startsWith('/') ? normalize(path) : path.replace(/[\\/]+$/, '')
     return (await isGoalDir($, dir)) ? dir : null
   }
-  return findGoalDir($, cwd)
+  return (await goalDirs($, cwd))[0] ?? null
 }
 
-// 방금 돈 /goal이 이 폴더의 goal-command.md에 적힌 것인가
-async function runsGoalOf($: any, dir: string, args: string): Promise<boolean> {
-  const line = (await readText($, `${dir}/goal-command.md`))?.match(/^\s*\/goal\s+(\S.*)$/m)?.[1]
-  return !!line && squash(args).startsWith(squash(line).slice(0, 200))
+// 방금 돈 /goal이 어느 폴더의 골인가. own: 그 폴더의 goal-command.md에 적힌 줄 그대로다.
+// 골잡이가 만드는 줄은 골마다 거의 같고 아주 같을 수도 있어서 줄만으로는 가릴 수 없다. 이 화면에서 보낸 글(sent)의 턴이 다시 시작한 골이면
+// 그 글의 골이고, 아니면 줄이 같은 골 가운데 가장 최근에 바뀐 것이다. 줄이 같은 골이 없으면 글의 골, 그것도 없으면 가장 최근에 바뀐 골이다
+async function goalOf($: any, args: string, sent: string): Promise<{ dir: string | undefined; own: boolean }> {
+  const dirs = await goalDirs($, await $.session.cwd(), sent || (await read($, board))?.dir)
+  const same: string[] = []
+  for (const d of dirs) {
+    const line = (await readText($, `${d}/goal-command.md`))?.match(/^\s*\/goal\s+(\S.*)$/m)?.[1]
+    if (line && squash(args) === squash(line)) same.push(d)
+  }
+  const dir = same.includes(sent) ? sent : same[0] ?? (sent || dirs[0])
+  return { dir, own: !!dir && same.includes(dir) }
 }
 
 // 폴더 경로 → 짧은 키 (서버 주소 파일 이름용)
@@ -297,6 +314,11 @@ async function webText($: any, dir: string, paseo: boolean, mode: 'auto' | 'expl
 
 const noop = () => {}
 
+// 화면을 그 자리가 보이게 움직인다. 이미 보이면 그대로다. 이 기능이 없는 판에서는 아무 일도 하지 않는다
+const reveal = ($: any, key: string) => void (async () => { try { await $.ui.scroll({ in: PANE, to: { key } }) } catch { /* 표시만 영향 */ } })()
+// 글쇠로 쓰던 중이면 초점까지 옮긴다. 마우스로 눌렀으면 초점은 옮겨지지 않으므로 화면만 움직인다
+const goTo = ($: any, key: string, see = key) => { void $.ui.focus({ requestId: PANE, key }).catch(noop); reveal($, see) }
+
 const ICON: Record<TaskState, string> = { todo: '·', doing: '▶', done: '✓', waiting: '⏸' }
 const COLOR: Partial<Record<TaskState, string>> = { doing: 'yellow', done: 'green', waiting: 'magenta' }
 
@@ -316,21 +338,24 @@ async function glancePress($: any, el: string): Promise<boolean> {
     const label = a?.answers[Number(pick[2])]?.label
     if (a?.open && label && !(await read($, pending))) {
       const k = askKey(b, a)
-      await update($, picks, p => { const { [k]: was, ...rest } = p; return was === label ? rest : { ...rest, [k]: label } })
+      const off = (await read($, picks))[k] === label // 고른 답을 다시 누르면 푼다
+      await update($, picks, p => { const { [k]: _, ...rest } = p; return off ? rest : { ...rest, [k]: label } })
       await update($, care, () => false)
+      if (!off) reveal($, 'send')
     }
     return true
   }
   if (el === 'send') {
     const p = await read($, picks)
-    if (chosen(b, p).some(x => x.why)) { await update($, care, () => true); void $.ui.focus({ requestId: PANE, key: 'back' }).catch(noop) } else await sendAnswers($)
+    if (chosen(b, p).some(x => x.why)) { await update($, care, () => true); goTo($, 'back', 'care') } else await sendAnswers($)
     return true
   }
   if (el === 'go') { await sendAnswers($); return true }
   if (el === 'back') {
     await update($, care, () => false)
-    const got = chosen(b, await read($, picks))[0]
-    if (got) void $.ui.focus({ requestId: PANE, key: `p:${b.asks.indexOf(got.a)}:${got.a.answers.findIndex(x => x.label === got.label)}` }).catch(noop)
+    const all = chosen(b, await read($, picks))
+    const got = all.find(x => x.why) ?? all[0]
+    if (got) goTo($, `p:${b.asks.indexOf(got.a)}:${got.a.answers.findIndex(x => x.label === got.label)}`)
     return true
   }
   if (el === 'free') { await update($, pending, () => null); return true }
@@ -393,6 +418,9 @@ async function glancePane($: any, ui: any, b: Board, sent: Pending | null, cols:
   }
   const got = chosen(b, p)
   const rest = asks.length - got.length
+  // 보내기 줄은 방금 고른(보냈으면 보낸) 부탁 바로 아래에 둔다. 맨 아래에 두면 부탁이 여럿일 때 화면 밖이라 보이지 않는다
+  const order = Object.keys(p)
+  const near = answering ? asks.filter(a => told.includes(a.id)).pop() : got.map(x => x.a).sort((x, y) => order.indexOf(askKey(b, x)) - order.indexOf(askKey(b, y))).pop()
   const bar = answering
     ? sent!.queued && !sent!.turnId
       ? <Box key="sentbar" flexDirection="column"><Text color="cyan">보낸 답은 AI가 하던 일을 마치면 전달됩니다. 풀린 부탁은 여기서 사라집니다.</Text><Button key="free" plain dimColor label="기다리지 않고 다시 고르기 (먼저 보낸 답도 그대로 전달됩니다)" onPress={noop} /></Box>
@@ -410,7 +438,7 @@ async function glancePane($: any, ui: any, b: Board, sent: Pending | null, cols:
           {row('carebar', <Button key="go" label={`고른 답 ${got.length}개 보내기`} variant="primary" onPress={noop} />, <Button key="back" label="다시 고르기" onPress={noop} />)}
         </Box>
       )
-      : lock ? null
+      : lock ? <Text key="wait" dimColor>먼저 보낸 글(「{sent!.label}」)의 답이 끝나면 고를 수 있습니다.</Text>
         : got.length
           ? row('sendbar', <Button key="send" label={`고른 답 ${got.length}개 보내기`} variant="primary" onPress={noop} />, <Text key="rest" dimColor>{rest ? `${rest}개는 답하지 않은 채로 남습니다. ` : ''}이 대화로 보냅니다.</Text>)
           : <Text key="hint" dimColor>답을 누르면 골라집니다. 여러 개를 골라 한 번에 보낼 수 있습니다.</Text>
@@ -445,8 +473,8 @@ async function glancePane($: any, ui: any, b: Board, sent: Pending | null, cols:
   const main = (
     <Box key="main" flexDirection="column" width={cols >= WIDE_GLANCE ? '58%' : '100%'} paddingRight={cols >= WIDE_GLANCE ? 2 : 0}>
       {asks.length ? <Text key="h-mine" bold color={answering ? undefined : 'magenta'}>{answering ? `보낸 답 ${told.length} · 확인하는 중${asks.length > told.length ? ` / 남은 부탁 ${asks.length - told.length}` : ''}` : `내 차례 ${asks.length}`}</Text> : null}
-      {asks.map(askCard)}
-      {asks.length ? bar : null}
+      {asks.flatMap((a, i) => (a === near ? [askCard(a), <Box key="near" flexDirection="column" marginBottom={i < asks.length - 1 ? 1 : 0}>{bar}</Box>] : [askCard(a)]))}
+      {(asks.length || answering) && !near ? bar : null}
       {rec.length ? (
         <Box key="rec" flexDirection="column" marginTop={asks.length ? 1 : 0}>
           <Text bold>확인이 필요한 기록 {rec.length}</Text>
@@ -635,8 +663,17 @@ async function boardCommand($: any, e: any): Promise<{ text: string; at?: string
   return { text: summaryText(b), at }
 }
 
+// 패널을 닫았을 때: 입력창 위 요약 줄도 내리고, 다시 열면 한눈에부터 보이게 한다
+async function closed($: any) {
+  await update($, board, b => b && { ...b, show: false })
+  if (home) home = { ...home, show: false }
+  await update($, selected, () => null)
+  await update($, screen, () => 'glance')
+}
+
 export const register: Register = on => {
   let last = ''
+  let pressedAt = -AGAIN_MS
   let timer: { cancel: () => void } | null = null
 
   on('session.start', async ($, e, next) => {
@@ -657,7 +694,12 @@ export const register: Register = on => {
     timer = $.clock.every(POLL_MS, async () => {
       try {
         const cur = await read($, board)
-        if (!cur) return
+        if (!cur) {
+          const h = home
+          home = null // 폴더가 사라졌으면 되풀이해 찾지 않는다
+          if (h) await refresh($, h.dir, h.show)
+          return
+        }
         const s = await stamp($, cur.dir)
         if (s !== last) { last = s; await refresh($, cur.dir) }
         else if (!cur.stale && (await $.clock.now()) - (cur.touched ?? 0) > STALE_MS) await update($, board, b => b && { ...b, stale: true })
@@ -672,10 +714,15 @@ export const register: Register = on => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       running = e.turnId
+      from = ''
       try {
         await update($, working, () => true)
         const p = await read($, pending)
-        if (p && !p.turnId && squash(e.text).includes(squash(p.text))) await update($, pending, () => ({ ...p, turnId: e.turnId }))
+        if (p && !p.turnId && squash(e.text).includes(squash(p.text))) {
+          from = p.dir
+          const b = p.queued && (await read($, board))?.dir === p.dir ? await refresh($, p.dir).catch(() => null) : null
+          await update($, pending, was => was && { ...was, turnId: e.turnId, about: b ? reshot(b, was.about) : was.about })
+        }
       } catch { /* 잠금 표시만 영향 */ }
     }
     return next(e)
@@ -686,9 +733,7 @@ export const register: Register = on => {
   // 사람이 Esc나 패널 테두리의 ×로 닫으면 ✕ 닫기 버튼과 똑같이 입력창 위 요약 줄도 내린다
   on('ui.close', async ($, e, next) => {
     if (e.id === PANE && e.origin?.kind === 'person') {
-      const b = await read($, board)
-      if (b) await update($, board, () => ({ ...b, show: false }))
-      await update($, selected, () => null)
+      await closed($)
     }
     return next(e)
   })
@@ -698,11 +743,15 @@ export const register: Register = on => {
   on('ui.press', async ($, e, next) => {
     const mine = e.plugin === 'playmaker' && e.requestId === PANE
     const done = { element: e.element }
+    if (mine) {
+      // 두 번 누르면 두 번째는 버린다. 그대로 받으면 고른 답이 도로 풀리거나, 방금 열린 확인 상자의 보내기가 읽기도 전에 눌린다
+      const now = await $.clock.now()
+      if (now - pressedAt < AGAIN_MS) return done
+      pressedAt = now
+    }
     if (mine && e.element === 'close') {
       // 패널을 닫고 입력창 위 요약 줄도 내린다. /playmaker로 다시 연다
-      const b = await read($, board)
-      if (b) await update($, board, () => ({ ...b, show: false }))
-      await update($, selected, () => null)
+      await closed($)
       await $.ui.close({ id: PANE })
       return done
     }
@@ -727,14 +776,15 @@ export const register: Register = on => {
       const tasks = (await read($, board))?.milestones.find(x => x.id === ms)?.tasks ?? []
       const words = (ref.startsWith('#') ? tasks[Number(ref.slice(1))] : tasks.find(t => t.id === ref))?.text ?? ''
       await update($, selected, () => (was?.key === key && (!ref.startsWith('#') || was.on === words) ? null : { key, on: words, compose: false }))
-      if (was?.key !== key && !(await read($, pending))) void $.ui.focus({ requestId: PANE, key: `a:${key}:0` }).catch(noop)
+      if (was?.key !== key && !(await read($, pending))) goTo($, `a:${key}:0`)
       return done
     }
     if (kind === 'x') { await update($, selected, () => null); return done }
     if (kind === 'w') {
       await update($, selected, was => ({ key, on: was?.key === key ? was.on : '', compose: true }))
-      // 입력칸으로 포커스를 옮긴다. 버튼에 남아 있으면 친 글자가 아래 입력창으로 간다
-      void $.ui.focus({ requestId: PANE, key: `in:${key}` }).catch(noop)
+      // 입력칸으로 초점을 옮긴다. 마우스로 눌렀으면 글쇠가 아직 아래 입력창에 있으므로 패널이 먼저 넘겨받는다. 그대로 두면 친 글자가 입력창으로 간다
+      await $.ui.open({ id: PANE, title: TITLE, closeOnEscape: true, focus: true }).catch(noop)
+      goTo($, `in:${key}`)
       return done
     }
     await sendTask($, ms, ref, { act: Number(act) })
@@ -753,19 +803,19 @@ export const register: Register = on => {
   // /goal로 골을 시작하면(골잡이 승인 뒤 자동 /goal 포함) 그 골 폴더의 보드를 연다.
   // /goal clear 같은 관리 명령은 건너뛰고, 보드를 못 열어도 /goal 자체는 그대로 돈다
   on('command.run', { command: 'goal' }, async ($, e, next) => {
+    const sent = from // 골이 새 턴을 시작하면 지워지므로 먼저 적어 둔다
     const r = await next(e)
     const args = e.args.trim()
     if (!args || /^(clear|stop|cancel|off|status|pause|resume)$/i.test(args)) return r
     try {
-      // 답을 보낸 뒤 골이 다시 시작된 것이면 지금 보드를 그대로 둔다. 다시 찾으면 같은 프로젝트의 다른 골로 옮겨 갈 수 있다
-      const cur = await read($, board)
-      const dir = cur && (await runsGoalOf($, cur.dir, args)) ? cur.dir : await locate($, '')
+      const { dir, own } = await goalOf($, args, sent)
       if (dir) {
         const b = await refresh($, dir, true)
         last = await stamp($, dir)
         if (!b.allDone) {
           void $.ui.open({ id: PANE, title: TITLE, closeOnEscape: true })
-          if (await isPaseo($)) void webText($, dir, true, 'auto').catch(noop)
+          // 이 골의 /goal을 돌리는 대화가 답을 받을 대화다. 어제 돌리다 쉬는 대화에 연결돼 있어도 이 대화로 옮긴다
+          if (await isPaseo($)) void webText($, dir, true, own ? 'explicit' : 'auto').catch(noop)
         }
       }
     } catch { /* 보드는 /playmaker로 따로 열 수 있다 */ }
@@ -781,7 +831,7 @@ export const register: Register = on => {
     const ui = $.ui.resolve(e)
     const { Box, Text, Button } = ui
     const b = await read($, board)
-    if (!b) return <Text dimColor>골 폴더를 찾지 못했습니다. /playmaker &lt;경로&gt;</Text>
+    if (!b) return <Text dimColor>골 폴더를 찾지 못했습니다. 이 대화에 /playmaker 를 적으면 다시 찾아봅니다.</Text>
     const at = await read($, screen)
     const sent = await read($, pending)
     const cols = e.props.bodyColumns ?? 80
@@ -801,7 +851,7 @@ export const register: Register = on => {
         </Box>
         {sent && !told.length ? (
           <Box key="told" flexDirection="column" marginBottom={1}>
-            <Text color="cyan">{`보낸 글: 「${sent.label}」${sent.dir === b.dir ? '' : ' (다른 골)'}. 답은 이 대화에 나옵니다. 답이 끝나면 다시 보낼 수 있습니다.`}</Text>
+            <Text color="cyan">{`보낸 글: 「${sent.label}」${sent.dir === b.dir ? '' : ' (다른 골)'}. ${sent.queued && !sent.turnId ? 'AI가 하던 일을 마치면 전달되고, ' : ''}답은 이 대화에 나옵니다. 답이 끝나면 다시 보낼 수 있습니다.`}</Text>
             <Button key="free" plain dimColor label="기다리지 않고 다시 보내기" onPress={noop} />
           </Box>
         ) : null}

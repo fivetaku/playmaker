@@ -122,7 +122,7 @@ Codex: `codex plugin marketplace add fivetaku/gptaku_plugins` 후 `codex plugin 
 
 ## 요구 사항
 
-- [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.287 이상**(mods), 터미널 또는 데스크톱 앱 Code 탭
+- [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.295 이상**(mods), 터미널 또는 데스크톱 앱 Code 탭
 - 터미널에서 패널을 옆에 붙이려면 `/tui fullscreen`과 110열 이상이 필요합니다. 그보다 좁으면 입력창 위에 뜹니다
 - 패널을 그리지 못하는 호스트(Paseo, `claude -p`, VS Code 채팅, 클라우드 세션)에서는 `/playmaker`가 텍스트 요약으로 답하고, `/playmaker web`으로 같은 보드를 로컬 웹 페이지로 볼 수 있습니다(127.0.0.1 전용, 2초마다 갱신, Node 22.18 이상)
 - **Paseo:** Paseo에서 돌고 있으면 스스로 알아채고, 진행 중인 골이 있으면 웹 보드를 켜서 Paseo 브라우저 탭으로 엽니다. 다음부터는 그 탭을 다시 쓰니, 오른쪽 분할 칸으로 한 번만 옮겨 두면 됩니다. 답은 보드를 켠 세션으로 가고, **받는 곳**을 눌러 다른 세션을 고를 수 있습니다

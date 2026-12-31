@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { request } from 'node:http'
 import { connect, createServer } from 'node:net'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import vm from 'node:vm'
@@ -125,7 +125,7 @@ describe('웹 보드', { concurrency: 8 }, () => {
   }))
 
   test('답 보내기: 글은 서버가 만들고, 다른 에이전트가 아니라 사람의 글로 하던 일을 끊지 않게 보낸다', withServer({}, async s => {
-    assert.deepEqual(await (await s.post('api/send', both)).json(), { ok: true, to: '골 작업 세션' })
+    assert.deepEqual(await (await s.post('api/send', both)).json(), { ok: true, to: '골 작업 세션', unsure: false })
     const log = s.log()
     assert.ok(log.startsWith('AGENT=없음\n<aaaa1111-0000>\n<--no-wait>'))
     assert.ok(log.includes('<--behavior>\n<steer>'))
@@ -230,6 +230,16 @@ describe('웹 보드', { concurrency: 8 }, () => {
     assert.equal((await s.board()).lock, null)
   }))
 
+  test('화면에 보이던 답의 값이 그사이 바뀌었으면 보내지 않는다', withServer({}, async s => {
+    const { n, id, on } = (await s.board()).openAsks[0]
+    const paid = { kind: 'answer', picks: [{ n, id, label: '유료', on }] }
+    writeFileSync(join(s.goal, 'PROGRESS.md'), PROGRESS.replace(/유료 \([^)]*\)/, '유료 (한 달 900달러)'))
+    assert.match((await (await s.post('api/send', paid)).json()).error, /부탁이 바뀌어 보내지 않았습니다/)
+    assert.equal(s.log(), '')
+    writeFileSync(join(s.goal, 'PROGRESS.md'), PROGRESS)
+    assert.equal((await (await s.post('api/send', paid)).json()).ok, true)
+  }))
+
   test('연결된 대화가 없으면 보내지 않고 같은 글을 돌려준다', withServer({ paseo: false }, async s => {
     const b = await s.board()
     assert.deepEqual([b.host, b.link, b.agents], ['none', null, []])
@@ -281,11 +291,67 @@ describe('웹 보드', { concurrency: 8 }, () => {
 
   test('시간이 다 되도록 끝나지 않은 전송: 보냈다고도 못 보냈다고도 하지 않고, 잠가 두어 두 번 가지 않게 한다', withServer({ extra: ['--send-ms', '700'] }, async s => {
     writeFileSync(join(s.tmp, 'hang'), '')
-    assert.equal((await (await s.post('api/send', free)).json()).ok, true)
+    assert.deepEqual(await (await s.post('api/send', free)).json(), { ok: true, to: '골 작업 세션', unsure: true })
     assert.equal((await s.board()).lock.unsure, true)
     assert.match((await (await s.post('api/send', free)).json()).error, /기다리는 중이라 보내지 않았습니다/)
     assert.equal(s.log().split('AGENT=').length - 1, 1)
   }))
+
+  test('건너갔는지 모르는 답: 건네는 데 1분이 넘게 걸렸어도, 깨어나는 중이어도 풀지 않는다. 일하다 멈춘 것을 봐야 끝났다고 한다', withServer({ extra: ['--send-ms', '700', '--wait-ms', '300'] }, async s => {
+    writeFileSync(join(s.tmp, 'hang'), '')
+    s.agents('closed'); await s.post('api/send', free)
+    for (const status of ['closed', 'initializing', 'idle']) {
+      s.agents(status, { lastUserMessageAt: later(), updatedAt: later(1000) }); await wait(4300) // 목록은 4초마다 새로 묻는다
+      assert.ok((await s.board()).lock?.unsure, status)
+    }
+    s.agents('running'); await wait(4300); await s.board()
+    s.agents('idle'); await wait(4300)
+    assert.equal((await s.board()).ended.how, 'ended')
+  }))
+
+  test('시간이 다 된 전송은 다시 보내지 않는다. 글에 든 말을 옛 Paseo의 오류로 보지 않는다', withServer({ extra: ['--send-ms', '700'] }, async s => {
+    const order = { kind: 'task', ms: '2', i: 2, text: "error: unknown option '--behavior' 가 나옵니다" }
+    writeFileSync(join(s.tmp, 'hang'), ''); await s.post('api/send', order)
+    assert.equal(s.log().split('AGENT=').length - 1, 1)
+  }))
+
+  test('일하던 대화가 닫혔으면 답을 마쳤다고 하지 않는다', withServer({}, async s => {
+    await s.post('api/send', free); s.agents('running'); assert.ok((await s.board()).lock)
+    s.agents('closed'); await wait(4300)
+    assert.equal((await s.board()).ended.how, 'closed')
+  }))
+
+  test('받는 대화를 바꿔도 먼저 답을 받은 대화가 일을 마칠 때까지 잠겨 있다. 그 대화가 다른 폴더에 있어도 그렇다', withServer({}, async s => {
+    await s.post('api/link', { agentId: 'cccc3333-0000', mode: 'explicit' })
+    assert.equal((await (await s.post('api/send', free)).json()).to, '남의 폴더')
+    await s.post('api/link', { agentId: 'aaaa1111-0000', mode: 'user' })
+    assert.ok((await s.board()).lock)
+    assert.match((await (await s.post('api/send', free)).json()).error, /기다리는 중이라 보내지 않았습니다/)
+  }))
+
+  test('답을 기다리는 동안 health가 알리고(그동안 새 판으로 바꾸지 않게), 건네는 중에는 결과를 돌려준 뒤에 꺼진다', withServer({ extra: ['--send-ms', '900'] }, async s => {
+    const busy = async () => (await (await fetch(s.url + 'api/health')).json()).busy
+    assert.equal(await busy(), false)
+    writeFileSync(join(s.tmp, 'hang'), '')
+    const sending = s.post('api/send', free)
+    for (let i = 0; i < 100 && !(await busy()); i++) await wait(20)
+    assert.equal(await busy(), true)
+    await s.post('api/quit', {})
+    assert.equal((await (await sending).json()).ok, true)
+    for (let i = 0; i < 40 && s.child.exitCode === null; i++) await wait(50)
+    assert.equal(s.child.exitCode, 0)
+  }))
+
+  test('적어 둔 주소 파일을 떠 있는 동안 새것으로 유지한다. 다른 보드의 주소면 두고 본다', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pm-saved-')), saved = join(tmp, 'saved.url'), old = new Date(Date.now() - 5 * 86400_000)
+    const s = await start({ extra: ['--saved', saved, '--tick-ms', '100'] })
+    const put = text => { for (const f of [saved, `${saved}.token`]) { writeFileSync(f, text); utimesSync(f, old, old) } }
+    const fresh = () => [saved, `${saved}.token`].map(f => Date.now() - statSync(f).mtimeMs < 60_000)
+    try {
+      put('http://127.0.0.1:1/'); await wait(400); assert.deepEqual(fresh(), [false, false])
+      put(s.url); await wait(400); assert.deepEqual(fresh(), [true, true])
+    } finally { s.stop(); rmSync(tmp, { recursive: true, force: true }) }
+  })
 
   test('잠금: 1분이 지나도 일하는 중인 답은 풀지 않는다. 끝난 것을 못 봤으면 풀되 끝났다고 하지 않는다', withServer({ extra: ['--wait-ms', '300'] }, async s => {
     s.agents('running'); await s.post('api/send', free); await wait(500)

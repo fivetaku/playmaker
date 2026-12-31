@@ -43,7 +43,7 @@ describe('Codex', { concurrency: 4 }, () => {
       const board = async () => (await fetch(a.url + 'api/board')).json()
       let b = await board()
       assert.deepEqual([b.host, b.link.name], ['codex', 'Codex thread-a'])
-      assert.deepEqual(await send(a.url, await p.token(), { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '올려요' }] }), { ok: true, to: 'Codex thread-a' })
+      assert.deepEqual(await send(a.url, await p.token(), { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '올려요' }] }), { ok: true, to: 'Codex thread-a', unsure: false })
       const log = readFileSync(p.log, 'utf8')
       assert.ok(log.startsWith('<queue>\n<--thread>\n<thread-aaaa>\n<--message>\n<[playmaker] 부탁에 대한 답입니다.'))
       assert.ok(log.includes('create_goal을 불러'))

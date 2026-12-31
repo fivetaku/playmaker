@@ -1,5 +1,5 @@
 import { test, expect, describe } from 'claude-code/testing'
-import { about, compose, farLine, handled, loopFor, loopInfo, looks, musts, noteLine, notes, nudge, openAsks, parseAcceptance, parseAsks, parseBlocks, parseBoard, parseChecks, parseLoop, readBoard, records, restLine, steps, summaryLine, summaryText, warnings, whyConfirm, youLine } from '../hooks/parse'
+import { about, commonCaution, compose, face, farLine, handled, loopFor, loopInfo, looks, musts, noteLine, notes, nudge, openAsks, parseAcceptance, parseAsks, parseBlocks, parseBoard, parseChecks, parseLoop, readBoard, records, restLine, steps, summaryLine, summaryText, warnings, whyConfirm, youLine } from '../hooks/parse'
 import type { Order } from '../hooks/parse'
 import { AC_JSON, ASKS, BLOCKED_PROGRESS, GOAL_COMMAND, LOOP, LOOP_BROKEN, LOOP_DONE, LOOP_GATE, PLAN_ASK, PLAN_LEGACY, PLAN_MIXED, PLAN_NEW, PLAN_TABLE, PROGRESS_ASK, PROGRESS_LEGACY, PROGRESS_NEW } from './fixtures'
 
@@ -31,6 +31,14 @@ describe('parser', () => {
     const b = parseBoard('/g', PLAN_NEW, p)
     expect(b.milestones[1]!.status).toBe('current')
     expect(b.mismatch.join()).toContain('「인증」 단계는 끝났다고 적혀 있는데 안 끝난 일이 3개 있습니다')
+  })
+
+  test('완료 기록에 단계의 일부만 적혀 있으면 단계가 끝났다는 말이 아니다', () => {
+    const b = (line: string) => parseBoard('/g', PLAN_NEW, `## 완료\n\n- ${line}\n`)
+    for (const line of ['M2-T1: 문구 확정', '마일스톤 2 일부: 문구 확정', '**M2 진행**: 문구 확정']) expect([line, b(line).mismatch]).toEqual([line, []])
+    expect(b('마일스톤 2 완료').mismatch.length).toBe(1)
+    expect(b('M1-T1: 뼈대').unlogged).toEqual([]) // 작업별로 적어 둔 것도 기록이다
+    expect(b('다른 일').unlogged).toEqual(['스캐폴딩'])
   })
 
   test('기존 형식: 완료 하위 항목, 병렬 진행, 사람 대기 추정', () => {
@@ -139,6 +147,15 @@ describe('단계 제목', () => {
       expect(restLine(b)).toBe('읽을 수 있는 단계는 모두 끝났습니다.')
     }
   })
+  test('어느 단계에도 들지 않은 안 끝난 일이 있거나 모르는 표시가 붙은 일이 있으면 다 끝났다고 하지 않는다', () => {
+    const JA = '## マイルストーン 1: 一\n- [x] M1-T1: 仕事\n'
+    for (const plan of [`${JA}\n## マイルストーン 1.5: 修正\n- [ ] M1.5-T1: 仕事\n`, `${JA}\n## マイルストーン 2 公開\n- [ ] M2-T1: 仕事\n`, `${DONE_PLAN}\n## 4단계: 배포\n- [ ] M4-T1: 일\n`, `${DONE_PLAN}\n## 추가 작업\n- [!] M4-T1: 일\n`]) {
+      const b = parseBoard('/g', plan, '')
+      expect([plan, b.allDone, b.unread.length]).toEqual([plan, false, 1])
+    }
+    expect(parseBoard('/g', '## 마일스톤 1: 가\n- [x] M1-T1: 일\n- [~] M1-T2: 미룬 일\n', '').allDone).toBe(false)
+    expect(parseBoard('/g', '## 마일스톤\n\n### M1 가\n- [ ] M1-T1: 일\n', '').unread).toEqual([])
+  })
   test('묶음 제목과 이미 읽은 단계를 다시 말하는 제목은 경고하지 않는다', () => {
     expect(parseBoard('/g', '## 마일스톤 (≤5)\n### M1 하나\n- [x] 일\n## 마일스톤별 검증\n## Milestones\n', '').unread).toEqual([])
     expect(parseBoard('/g', '## 마일스톤 1: 하나\n- [x] 일\n## 마일스톤 1 회고\n', '').unread).toEqual([])
@@ -149,11 +166,17 @@ describe('부탁', () => {
   test('묶음마다 칸을 모두 읽고, 답은 이름과 고르면 생기는 일로 나눈다', () => {
     const [a, c] = parseAsks(PROGRESS_ASK)
     expect(a).toEqual({
-      id: 'Q1', open: true, taskId: 'M2-T1', date: '2026-12-30', text: '지도를 유료와 무료 중 어느 쪽으로 쓸지 골라 주세요.', why: '돈이 드는 선택이라 사람이 정하기로 되어 있습니다.', how: '', unsure: false,
+      id: 'Q1', open: true, taskId: 'M2-T1', date: '2026-12-30', text: '지도를 유료와 무료 중 어느 쪽으로 쓸지 골라 주세요.', why: '돈이 드는 선택이라 사람이 정하기로 되어 있습니다.', how: '', caution: '유료는 매달 9달러가 듭니다.', unsure: false,
       answers: [{ label: '유료', effect: '한 달 9달러, 하루 10만 번까지', caution: '유료는 매달 9달러가 듭니다.' }, { label: '무료', effect: '돈이 안 들고, 하루 1,000번까지', caution: '' }],
     })
     expect(c!.how).toContain('`setphone`')
     expect(c!.answers.map(x => x.caution)).toEqual(['', ''])
+  })
+  test('고를 답이 없는 부탁도 주의는 보인다', () => {
+    const b = parseBoard('/g', PLAN_ASK, '## 부탁\n- [!] Q1 · M2-T1 · 2026-12-30\n  - 부탁: 옛 자료를 지워 주세요.\n  - 주의: 지우면 되돌릴 수 없습니다.\n')
+    expect(commonCaution(b.asks[0]!)).toBe('지우면 되돌릴 수 없습니다.')
+    expect(summaryText(b)).toContain('주의: 지우면 되돌릴 수 없습니다.')
+    expect(parseAsks('## 부탁\n- [!] Q1 · M1-T1 · 2026-12-30\n  - 부탁: 가\n  - 주의: 없음\n')[0]!.caution).toBe('')
   })
   test('풀린 부탁은 닫힌 것으로 읽고, 새 부탁이 같은 번호를 다시 써도 열린 쪽을 고른다', () => {
     const t = '## 부탁\n- [x] Q1 · M1-T1 · 2026-12-01\n  - 부탁: 옛 부탁\n  - 답: 가 | 나\n  - 주의: 없음\n  - 결과: 2026-12-02 가\n- [!] Q1 · M2-T1 · 2026-12-30\n  - 부탁: 새 부탁\n  - 답: 다 | 라\n  - 주의: 없음\n'
@@ -194,6 +217,14 @@ describe('부탁: 흔들린 모양', () => {
       ['무료 | 유료', '유료는 한 달 9달러가 듭니다.', '무료 유료!'],
       ['Publish | Not yet', '"Publish" cannot be undone.', 'Publish! Not yet'],
       ['삭제 | 보관', '삭제는 되돌릴 수 없습니다.\n  - 주의: 보관은 돈이 듭니다.', '삭제! 보관!'],
+      // 다른 답을 돌려 말하거나 조금 다르게 적은 것
+      ['모두에게 보내기 | 한 통만 보내기', '"모두에게 보내기"는 요금이 들고, 한 통만 보내도 실제 문자가 나갑니다.', '모두에게 보내기! 한 통만 보내기!'],
+      ['보내기 | 나중에', '"나중에" 말고는 되돌릴 수 없습니다.', '보내기! 나중에!'],
+      ['보내기 | 나중에', '나중에는 언제든 고를 수 있지만, 문자가 한 번 나가면 되돌릴 수 없습니다.', '보내기! 나중에!'],
+      ['유료 | 무료', '무료가 아니면 매달 9달러가 듭니다.', '유료! 무료!'],
+      ['공개 | 나중에', '"나중에"만 되돌릴 수 있습니다.', '공개! 나중에!'],
+      ['Publish now | Not yet', 'Anything but "Not yet" emails 320 people.', 'Publish now! Not yet!'],
+      ['했어요 | 나중에 할게요', '"했어요"는 확인되면 실제 문자 한 통만 나갑니다.', '했어요! 나중에 할게요'],
     ] as const) expect([caution, marks(`  - 답: ${answers}\n  - 주의: ${caution}\n`)]).toEqual([caution, want])
   })
   test('이름이 괄호 안에서만 다른 답도 서로 다른 답이다', () => {
@@ -204,6 +235,13 @@ describe('부탁: 흔들린 모양', () => {
   test('번호 목록, 되풀이한 답 줄, 모르는 칸', () => {
     expect(marks('  - 답:\n    1. 유료 (월 9달러)\n    2. 무료\n  - 주의: 없음\n')).toBe('유료 무료')
     expect(marks('  - 답: 유료 (월 9달러)\n  - 답: 무료\n  - 추천: 무료. 지금 쓰는 양이면 충분합니다.\n  - 주의: 없음\n')).toBe('유료 무료')
+  })
+  test('방법에 딸린 코드 블록의 명령과 차례 번호는 남기고, 모르는 표시가 붙은 부탁도 열린 것으로 읽는다', () => {
+    const how = (t: string) => ask(`  - 방법: ${t}\n  - 답: 했어요 | 나중에\n  - 주의: 없음\n`)
+    const cmd = how('새 창에 붙여 넣습니다.\n    ```bash\n    cd ~/shop\n    python3 add.py\n    ```')
+    expect([cmd.how, cmd.answers.length]).toEqual(['새 창에 붙여 넣습니다. `cd ~/shop` `python3 add.py`', 2])
+    expect(how('\n    1. 새 창을 엽니다\n    2. 번호를 넣습니다').how).toBe('1. 새 창을 엽니다 2. 번호를 넣습니다')
+    expect(openAsks(parseBoard('/g', PLAN_ASK, ASKS.replace('- [!] Q1', '- [~] Q1'))).map(a => a.id)).toEqual(['Q1', 'Q2'])
   })
   test('윈도 줄 끝과 한 줄짜리 ```명령```이 있어도 뒤의 부탁과 막힘 줄을 읽는다', () => {
     const progress = '## 부탁\n\n- [!] Q1 · M1-T1 · 2026-12-31\n  - 부탁: 할까요?\n  - 방법: 아래를 칩니다\n    ```setphone```\n  - 답: 네 | 아니요\n  - 주의: 없음\n- [!] Q2 · M1-T2 · 2026-12-31\n  - 부탁: 둘째\n\nBLOCKED: 다른 일\n'
@@ -216,6 +254,7 @@ describe('부탁: 흔들린 모양', () => {
   test('색 코드와 제어 문자는 빼고 읽는다', () => {
     const b = parseBoard('/g', '## 마일스톤 1: 가\u001b[32m색\u001b[39m\n- [x] 일\u0007\n', '## 마지막 검증 결과\n\n\u001b[32m✓\u001b[39m 12 tests passed\n')
     expect([b.milestones[0]!.name, b.milestones[0]!.tasks[0]!.text, b.lastValidation]).toEqual(['가색', '일', '✓ 12 tests passed'])
+    expect(parseBoard('/g', DONE_PLAN, '## 마지막 검증 결과\n\u001b]0;npm test\n\nBLOCKED: 남은 일\n').blocks).toEqual(['남은 일']) // 끊긴 코드가 뒤의 글을 삼키지 않는다
   })
   test('답할 것이 둘 이상이면 기록에 적힌 번호를 붙인다. 풀린 것이 있어도 화면 번호와 기록 번호가 같다', () => {
     const t = summaryText(parseBoard('/g', PLAN_ASK, `${ASKS.replace('- [!] Q1', '- [x] Q1')}- [!] Q3 · M2-T3 · 2026-12-31\n  - 부탁: 손님에게 보낼까요?\n  - 답: 네 | 아니요\n  - 주의: 없음\n`))
@@ -240,7 +279,7 @@ describe('막힘 줄과 확인이 필요한 기록', () => {
   test('부탁 번호로 시작하는 줄만 그 부탁의 상태를 따른다. 사유 안에서 지난 답을 말한 줄은 살아 있다', () => {
     const left = (why: string) => records(parseBoard('/g', DONE_PLAN, `${ASKS.replaceAll('[!]', '[x]')}\nBLOCKED: ${why}\n`))
     for (const why of ['Q1 유료 여부', 'Q1과 Q2 답 대기', 'Q1, Q2', '(Q1) 답']) expect([why, left(why)]).toEqual([why, []])
-    for (const why of ['결제 창이 안 열림 (Q1 답대로 유료로 시도)', 'Q1분기 자료가 없음']) expect(left(why)).toEqual([why])
+    for (const why of ['결제 창이 안 열림 (Q1 답대로 유료로 시도)', 'Q1분기 자료가 없음', 'Q1 답대로 유료로 바꿨지만 카드 결제가 거절됐다']) expect(left(why)).toEqual([why])
   })
   test('"없음"이라고 적은 막힘 줄은 막힌 것이 아니다', () => {
     for (const why of ['없음', '(없음)', '해당 없음', 'none', 'N/A', '-']) expect([why, parseBoard('/g', DONE_PLAN, `BLOCKED: ${why}\n`).allDone]).toEqual([why, true])
@@ -343,6 +382,10 @@ describe('acceptance.json', () => {
     const broken = readBoard('/g', { plan: PLAN_NEW, progress: '', acceptance: '[{' })
     expect(notes(broken).join()).toContain('완료 기준을 몇 개 통과했는지 읽지 못했습니다')
     expect(warnings(broken)).toEqual([]) // 답할 것이 아니라서 첫 화면에는 띄우지 않는다
+    const over = readBoard('/g', { plan: DONE_PLAN, progress: '', acceptance: '[{' }) // 단계가 다 끝났으면 끝났는지를 가르는 기준이라 첫 화면에서 알린다
+    expect([over.allDone, youLine(over), restLine(over)]).toEqual([false, '완료 기준을 읽지 못해 다 끝났는지는 알 수 없습니다.', '단계는 모두 끝났습니다. 골이 끝났는지는 알 수 없습니다.'])
+    expect(warnings(over).join()).toContain('"acceptance.json 파일을 고쳐 줘"')
+    expect(notes(over)).toEqual([])
     expect(notes(readBoard('/g', { plan: PLAN_NEW, progress: '' }))).toEqual([])
   })
 })
@@ -372,6 +415,10 @@ describe('첫머리', () => {
       [OLD, '마일스톤 1 모두 완료, 마일스톤 2 시작 전', 'done,todo,todo'],
       [OLD, '2026-12-31 마일스톤 1 모두 완료. 다음은 마일스톤 2', 'done,todo,todo'],
       [OLD, '마일스톤 1~3 모두 완료', 'done,done,done'],
+      [OLD, '모두 완료. 남은 일 없음', 'done,done,done'],
+      [OLD, '구현 모두 완료, 실기기 확인 대기', 'todo,todo,todo'],
+      [OLD, '전체 완료까지 한 단계 남음', 'todo,todo,todo'],
+      [OLD, '마일스톤 2 — 문구 작업 모두 완료, 보내기는 사장님 확인 대기', 'todo,current,todo'],
       [OLD, '전체 완료 (2026-12-31)', 'done,done,done'],
     ] as const) expect([text, parseBoard('/g', plan, `## 현재 마일스톤\n\n${text}\n`).milestones.map(m => m.status).join()]).toEqual([text, want])
   })
@@ -380,6 +427,13 @@ describe('첫머리', () => {
     expect([left.allDone, youLine(left), restLine(left)]).toEqual([false, '완료 기준 3개 중 1개가 아직 통과하지 못했습니다.', '단계는 모두 끝났지만 골은 아직 끝나지 않았습니다.'])
     const loop = readBoard('/g', { plan: DONE_PLAN, progress: '', loop: parseLoop(LOOP) })
     expect([loop.allDone, youLine(loop)]).toEqual([false, '마지막 확인이 아직 끝나지 않았습니다.'])
+    const ended = (text: string, progress = '') => youLine(readBoard('/g', { plan: DONE_PLAN, progress, loop: parseLoop(text) }))
+    const STOPPED = LOOP.replace('- status: active', '- status: stopped')
+    expect(ended(STOPPED)).toBe('마지막 확인이 아직 끝나지 않았습니다.') // 검증 3/5에서 멈춘 루프
+    expect(ended(STOPPED.replace('통과 3/5', '통과 5/5'))).toBe('더 하실 일은 없습니다.')
+    expect(ended(LOOP.replace(/판정: 계속\n$/, '판정: 완료 조건 미달 → 계속\n'))).toBe('마지막 확인이 아직 끝나지 않았습니다.')
+    const answered = '## 부탁\n- [x] Q1 · M2-T1 · 2026-12-31\n  - 부탁: 가\n  - 답: 나 | 다\n  - 주의: 없음\n'
+    expect(ended(LOOP_GATE.replace('gate_pending: 운영', 'gate_pending: Q1 운영'), answered)).toBe('마지막 확인이 아직 끝나지 않았습니다.') // 답은 받았는데 아직 다시 돌지 않은 루프
     expect(readBoard('/g', { plan: DONE_PLAN, progress: '', loop: parseLoop(LOOP.replace(/판정: 계속\n$/, '판정: done\n')) }).allDone).toBe(true) // 판정은 완료인데 머리말만 안 고친 루프
   })
   test('기다려도 저절로 이어지지 않을 때 대화에 적을 말을 알려 준다', () => {
@@ -449,6 +503,16 @@ describe('보내는 글', () => {
       { kind: 'task', ms: '2', i: 0, act: 0, on: '다른 작업' }, { kind: 'task', ms: '2', i: 0, act: 2, label: '이것부터 해' }, { kind: 'task', ms: '2', i: 9, act: 0 },
       { kind: 'look', i: 0 },
     ] as Order[]) { const m = compose(asked(), o, 'claude'); expect('error' in m && m.error).toContain('바뀌어 보내지 않았습니다') }
+  })
+  test('질문이 그대로여도 답의 값이나 주의가 바뀌었으면 보내지 않는다', () => {
+    const on = face(asked().asks[0]!)
+    const pick = (progress: string) => compose(asked({ progress }), { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '유료', on }] }, 'claude')
+    expect('text' in pick(PROGRESS_ASK)).toBe(true)
+    expect('text' in pick(PROGRESS_ASK.replace('돈이 드는 선택이라', '돈이 드는 일이라'))).toBe(true) // 이유만 다듬은 것
+    for (const now of [PROGRESS_ASK.replace('한 달 9달러', '한 달 900달러'), PROGRESS_ASK.replace('유료는 매달 9달러가 듭니다.', '유료는 되돌릴 수 없습니다.')]) {
+      const m = pick(now)
+      expect('error' in m && m.error).toContain('부탁이 바뀌어 보내지 않았습니다')
+    }
   })
   test('받은 쪽이 다뤘는지: 풀렸거나 까닭이 적혔을 때만. 기록이 비었거나 부탁이 안 보이면 아니다', () => {
     const { about } = text({ kind: 'answer', picks: [{ n: 1, id: 'Q2', label: '나중에 할게요' }] })

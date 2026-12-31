@@ -124,7 +124,7 @@ Codex の場合: `codex plugin marketplace add fivetaku/gptaku_plugins` を実�
 
 ## 必要条件
 
-- [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.287 以上**(mods)、ターミナルまたはデスクトップアプリの Code タブ
+- [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.295 以上**(mods)、ターミナルまたはデスクトップアプリの Code タブ
 - ターミナルでパネルを会話の横に固定するには `/tui fullscreen` と110列以上が必要です。それより狭いと入力欄の上に表示されます
 - パネルを描けないホスト(Paseo、`claude -p`、VS Code チャット、クラウドセッション)では `/playmaker` がテキスト要約を返し、`/playmaker web` で同じボードをローカルのウェブページとして見られます(127.0.0.1 のみ、2秒ごとに更新、Node 22.18 以上)
 - **Paseo:** Paseo 上で動いていることを自ら検知し、進行中のゴールがあればウェブボードを起動して Paseo のブラウザタブで開きます(次回からはそのタブを再利用するので、右の分割に一度移すだけです)。返事はボードを開いたセッションに送られます。**받는 곳**(送り先)を押すと別のセッションを選べます
