@@ -1,240 +1,413 @@
-// 웹 보기 서버 테스트: node --test plugins/playmaker/web/server.test.mjs
-// 가짜 paseo CLI로 세션 목록·전송을 흉내 내고, 읽기·연결·토큰·출처 검사를 확인한다.
-import { test, before, after } from 'node:test'
+// 웹 보드 서버 시험: node --test web/server.test.mjs
+// 가짜 paseo CLI로 세션 목록과 전송을 흉내 내고, 읽기·보내기·잠금·토큰 검사를 확인한다. 시험마다 서버를 따로 띄워 함께 돈다.
+import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { chmodSync, mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs'
+import { request } from 'node:http'
+import { connect, createServer } from 'node:net'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import vm from 'node:vm'
-import { LOOP_ACTIONS } from '../hooks/parse.ts'
 
-const PLAN = `# PLAN
+const PLAN = `# PLAN — 설정 토글
 
 ## 마일스톤 1: 저장과 복원
 - 완료 조건: 새로고침 뒤 값이 남는다
 - [x] M1-T1: 토글 변경 시 저장한다
-- [>] M1-T2: 로드 시 복원한다
+- [x] M1-T2: 로드 시 복원한다
 
 ## 마일스톤 2: 격리
-- [!] M2-T1: 사용자 키만 저장하도록 제한한다
-- [ ] M2-T2: 검증을 실행한다
+- [!] M2-T1: 지도 서비스를 연결한다
+- [!] M2-T2: 문자 한 통을 보내 확인한다
+- [ ] M2-T3: 검증을 실행한다
 `
 const PROGRESS = `# PROGRESS
 
+## 부탁
+
+- [!] Q1 · M2-T1 · 2026-12-30
+  - 부탁: 지도를 유료로 쓸까요, 무료로 쓸까요?
+  - 이유: 돈이 드는 선택입니다.
+  - 답: 유료 (한 달 9달러) | 무료 (하루 1,000번까지)
+  - 주의: 유료는 매달 9달러가 듭니다.
+- [!] Q2 · M2-T2 · 2026-12-30
+  - 부탁: 번호를 넣어 주세요.
+  - 방법: \`setphone\`을 실행합니다.
+  - 답: 했어요 (확인하고 이어 갑니다) | 나중에 할게요 (그대로 남습니다)
+  - 주의: 없음
+
 ## 현재 골
 설정 토글을 유지한다.
-
-## 현재 마일스톤
-M1 진행 중.
-
-## 완료
-(없음)
 `
+const wait = ms => new Promise(r => setTimeout(r, ms))
+const later = (ms = 0) => new Date(Date.now() + ms).toISOString()
+let nextPort = 4850
 
-const tmp = mkdtempSync(join(tmpdir(), 'pm-web-test-'))
-const goal = join(tmp, 'goal')
-const sentLog = join(tmp, 'sent.log')
-const fake = join(tmp, 'paseo')
-const portFile = join(tmp, 'url')
-let child, url, token
-
-before(async () => {
-  await import('node:fs').then(fs => fs.mkdirSync(goal))
-  writeFileSync(join(goal, 'PLAN.md'), PLAN)
-  writeFileSync(join(goal, 'PROGRESS.md'), PROGRESS)
-  // 가짜 paseo: ls --json 은 이 골 폴더에서 도는 세션 둘을, send 는 인자를 기록
+// 서버 하나와 그 서버의 골 폴더·가짜 paseo. 세션 상태는 agents.json을 바꿔 흉내 낸다
+async function start({ paseo = true, extra = [], env = {}, progress = PROGRESS, plan = PLAN } = {}) {
+  const tmp = mkdtempSync(join(tmpdir(), 'pm-web-test-')), goal = join(tmp, 'goal'), file = join(tmp, 'url'), sentLog = join(tmp, 'sent.log'), agentsFile = join(tmp, 'agents.json'), fake = join(tmp, 'paseo')
+  mkdirSync(goal)
+  writeFileSync(join(goal, 'PLAN.md'), plan)
+  writeFileSync(join(goal, 'PROGRESS.md'), progress)
+  writeFileSync(join(goal, 'goal-command.md'), '/goal 모든 작업이 끝나면 완료다.\n')
+  const agents = (status = 'idle', more = {}) => writeFileSync(agentsFile, JSON.stringify([
+    { id: 'aaaa1111-0000', shortId: 'aaaa111', name: '골 작업 세션', provider: 'claude/opus', status, cwd: tmp, ...more },
+    { id: 'bbbb2222-0000', shortId: 'bbbb222', name: '코덱스 세션', provider: 'codex/gpt', status: 'running', cwd: tmp },
+    { id: 'cccc3333-0000', shortId: 'cccc333', name: '남의 폴더', provider: 'claude/opus', status: 'idle', cwd: '/elsewhere' },
+    { id: 'dddd4444-0000', shortId: 'dddd444', name: '닫힌 세션', provider: 'claude/opus', status: 'closed', cwd: tmp }]))
+  agents()
+  // send: 물려받은 에이전트 ID와 인자를 그대로 적는다. 줄바꿈이 든 글도 한 인자로 남게 앞뒤에 표시를 둔다
   writeFileSync(fake, `#!/bin/sh
+echo "$1" >> "${tmp}/calls.log"
 case "$1" in
-  ls) printf '[{"id":"aaaa1111-0000","shortId":"aaaa111","name":"골 작업 세션","status":"idle","cwd":"${tmp}"},{"id":"bbbb2222-0000","shortId":"bbbb222","name":"다른 세션","status":"running","cwd":"${tmp}"},{"id":"cccc3333-0000","shortId":"cccc333","name":"남의 폴더","status":"idle","cwd":"/elsewhere"}]' ;;
-  send) shift; printf '%s\\n' "$@" >> "${sentLog}"; printf '{"status":"sent"}' ;;
+  ls) [ -e "${tmp}/slow-ls" ] && sleep 1; cat "${agentsFile}" ;;
+  send) shift; [ -e "${tmp}/old" ] && case "$*" in *--behavior*) echo "error: unknown option '--behavior'" >&2; exit 1 ;; esac
+    [ -e "${tmp}/broken" ] && { echo "daemon is down" >&2; exit 1; }
+    { echo "AGENT=\${PASEO_AGENT_ID:-없음}"; for a in "$@"; do printf '<%s>\\n' "$a"; done; } >> "${sentLog}"
+    [ -e "${tmp}/hang" ] && exec sleep 20
+    printf '{"status":"sent"}' ;;
 esac
 `)
   chmodSync(fake, 0o755)
-  child = spawn(process.execPath, [new URL('./server.mjs', import.meta.url).pathname, '--dir', goal, '--port', '4890', '--port-file', portFile, '--paseo', fake, '--project', tmp, '--agent', 'aaaa1111-0000'], { stdio: 'ignore' })
-  for (let i = 0; i < 50 && !existsSync(portFile + '.token'); i++) await new Promise(r => setTimeout(r, 100))
-  for (let i = 0; i < 50 && !(existsSync(portFile) && readFileSync(portFile, 'utf8')); i++) await new Promise(r => setTimeout(r, 100))
-  url = readFileSync(portFile, 'utf8')
-  token = readFileSync(portFile + '.token', 'utf8')
-})
-
-after(() => child?.kill())
-
-const post = (path, body, headers = {}) => fetch(url + path, {
-  method: 'POST',
-  headers: { 'content-type': 'application/json', 'x-playmaker-token': token, origin: url.replace(/\/$/, ''), ...headers },
-  body: JSON.stringify(body),
-})
-
-test('health: 이 골 폴더를 알려 준다', async () => {
-  const h = await (await fetch(url + 'api/health')).json()
-  assert.equal(h.app, 'playmaker')
-  assert.equal(h.dir, goal)
-})
-
-test('board: 마커 4종을 상태로 읽고, 같은 프로젝트 세션만 목록에 올린다', async () => {
-  const b = await (await fetch(url + 'api/board')).json()
-  assert.deepEqual(b.milestones[0].tasks.map(t => t.state), ['done', 'doing'])
-  assert.deepEqual(b.milestones[1].tasks.map(t => t.state), ['waiting', 'todo'])
-  assert.equal(b.paseo, true)
-  assert.equal(b.link.name, '골 작업 세션')
-  assert.deepEqual(b.agents.map(a => a.name), ['골 작업 세션', '다른 세션'])
-})
-
-test('페이지: 토큰이 심겨 있고 자리표시자는 남지 않는다', async () => {
-  const html = await (await fetch(url)).text()
-  assert.ok(html.includes(token))
-  assert.ok(!html.includes('__TOKEN__'))
-})
-
-test('쓰기 요청: 토큰이 없거나 다른 출처면 403', async () => {
-  assert.equal((await post('api/send', { text: 'x' }, { 'x-playmaker-token': 'wrong' })).status, 403)
-  assert.equal((await post('api/send', { text: 'x' }, { origin: 'http://evil.example' })).status, 403)
-  assert.equal((await post('api/link', { agentId: 'bbbb2222-0000' }, { 'x-playmaker-token': '' })).status, 403)
-})
-
-test('전송: 연결된 세션으로 paseo send, 보낸 기록에 작업·이름이 남는다', async () => {
-  const r = await (await post('api/send', { text: '[playmaker · M2-T1] 확인', task: 'M2-T1', label: '승인하고 진행' })).json()
-  assert.equal(r.ok, true)
-  assert.equal(r.to, '골 작업 세션')
-  const argv = readFileSync(sentLog, 'utf8').trim().split('\n')
-  assert.equal(argv[0], 'aaaa1111-0000')
-  assert.ok(argv.includes('--no-wait'))
-  assert.ok(argv.includes('[playmaker · M2-T1] 확인'))
-  const b = await (await fetch(url + 'api/board')).json()
-  assert.equal(b.sent[0].task, 'M2-T1')
-  assert.equal(b.sent[0].label, '승인하고 진행')
-})
-
-test('연결: auto는 살아 있는 연결을 바꾸지 않고, user는 바꾼다', async () => {
-  let b = await (await post('api/link', { agentId: 'bbbb2222-0000', mode: 'auto' })).json()
-  assert.equal(b.link.name, '골 작업 세션')
-  b = await (await post('api/link', { agentId: 'bbbb2222-0000', mode: 'user' })).json()
-  assert.equal(b.link.name, '다른 세션')
-})
-
-test('빈 메시지는 400', async () => {
-  assert.equal((await post('api/send', { text: '   ' })).status, 400)
-})
-
-// ── insane-loop 저널(LOOP.md) ── 요청마다 다시 읽으므로 파일을 바꿔 가며 확인한다
-const LOOP = `# insane-loop 저널: 설정 토글
-
-- status: gate_pending
-- reviewer: codex (사다리2단)
-
-## 회차 3 — 2026-10-21
-- 검증: 통과 4/6 / 실패 항목: V5, V6
-- 사다리 단계: 2 / 리뷰어: codex
-- 판정: gate_pending: 서버 저장도 할까요?
-`
-const board = async () => (await fetch(url + 'api/board')).json()
-
-test('LOOP.md 없음: 루프 필드가 없다', async () => {
-  const b = await board()
-  assert.equal(b.loop, undefined)
-  assert.equal(b.loopInfo, undefined)
-})
-
-test('LOOP.md gate_pending(골 폴더): 회차 줄과 판단 대기 질문', async () => {
-  writeFileSync(join(goal, 'LOOP.md'), LOOP)
-  try {
-    const b = await board()
-    assert.equal(b.loop.status, 'gate_pending')
-    assert.equal(b.loopInfo, '루프 회차 3 · 검증 4/6 · 사다리 2단')
-    assert.equal(b.loopGate, '⏸ 판단 대기: 서버 저장도 할까요?')
-    assert.deepEqual(b.milestones[0].tasks.map(t => t.state), ['done', 'doing'])
-  } finally { rmSync(join(goal, 'LOOP.md')) }
-})
-
-test('LOOP.md 있음(골 폴더 위 1단계)·done: 루프 완료', async () => {
-  writeFileSync(join(tmp, 'LOOP.md'), LOOP.replace('- status: gate_pending', '- status: done').replace('통과 4/6 / 실패 항목: V5, V6', '통과 6/6').replace(/- 판정: .*\n$/, '- 판정: done\n'))
-  try {
-    const b = await board()
-    assert.equal(b.loopInfo, '루프 완료 · 회차 3 · 검증 6/6 · 사다리 2단')
-    assert.equal(b.loopGate, '')
-  } finally { rmSync(join(tmp, 'LOOP.md')) }
-})
-
-test('LOOP.md 깨진 형식: 보드는 그대로, 루프 표시만 빠진다', async () => {
-  writeFileSync(join(goal, 'LOOP.md'), '아무 형식 없는 메모\n- 그냥 목록\n')
-  try {
-    const b = await board()
-    assert.equal(b.error, undefined)
-    assert.equal(b.loop, undefined)
-    assert.equal(b.milestones.length, 2)
-  } finally { rmSync(join(goal, 'LOOP.md')) }
-})
-
-test('페이지: 루프 줄 자리와 루프 카드 행동(parse.ts와 같은 문구)이 있다', async () => {
-  const html = await (await fetch(url)).text()
-  assert.ok(html.includes('id="loop"'))
-  for (const list of Object.values(LOOP_ACTIONS)) for (const [label, body] of list) {
-    assert.ok(html.includes(`'${label}'`), label)
-    assert.ok(html.includes(`'${body}'`), label)
+  const port = (nextPort += 3)
+  const child = spawn(process.execPath, ['--no-warnings', new URL('./server.mjs', import.meta.url).pathname, '--dir', goal, '--port', String(port), '--port-file', file, ...(paseo ? ['--paseo', fake, '--project', tmp, '--agent', 'aaaa1111-0000'] : []), ...extra], { stdio: 'ignore', env: { ...process.env, PASEO_AGENT_ID: 'aaaa1111-0000', ...env } })
+  for (let i = 0; i < 100 && !(existsSync(file) && readFileSync(file, 'utf8')); i++) await wait(50)
+  const url = readFileSync(file, 'utf8'), token = readFileSync(file + '.token', 'utf8')
+  return {
+    tmp, goal, url, token, child, agents, file,
+    calls: () => (existsSync(`${tmp}/calls.log`) ? readFileSync(`${tmp}/calls.log`, 'utf8').trim().split('\n') : []),
+    log: () => (existsSync(sentLog) ? readFileSync(sentLog, 'utf8') : ''),
+    board: async () => (await fetch(url + 'api/board')).json(),
+    raw: async () => (await fetch(url + 'api/board')).text(),
+    post: (path, body, headers = {}) => fetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-playmaker-token': token, origin: url.replace(/\/$/, ''), ...headers }, body: JSON.stringify(body) }),
+    stop: () => { child.kill(); rmSync(tmp, { recursive: true, force: true }) },
   }
-})
+}
+const withServer = (opts, fn) => async () => { const s = await start(opts); try { await fn(s) } finally { s.stop() } }
+const free = { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '무료' }] }
+const both = { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '무료' }, { n: 1, id: 'Q2', label: '했어요' }] }
 
-// ── 아무도 안 볼 때의 비용 ──
-test('세션 목록: 조용할 때는 자주 묻지 않고, 메시지를 보낸 뒤에는 바로 다시 묻는다', async () => {
-  const lsLog = join(tmp, 'ls.log'), counting = join(tmp, 'paseo-count'), file = join(tmp, 'url2')
-  writeFileSync(counting, `#!/bin/sh\n[ "$1" = ls ] && echo x >> "${lsLog}"\nexec "${fake}" "$@"\n`)
-  chmodSync(counting, 0o755)
-  const calls = () => (existsSync(lsLog) ? readFileSync(lsLog, 'utf8').trim().split('\n').length : 0)
-  const wait = ms => new Promise(r => setTimeout(r, ms))
-  const p = spawn(process.execPath, [new URL('./server.mjs', import.meta.url).pathname, '--dir', goal, '--port', '4930', '--port-file', file, '--paseo', counting, '--project', tmp, '--agent', 'aaaa1111-0000'], { stdio: 'ignore' })
-  try {
-    for (let i = 0; i < 50 && !(existsSync(file) && readFileSync(file, 'utf8')); i++) await wait(100)
-    const u = readFileSync(file, 'utf8'), look = async () => (await fetch(u + 'api/board')).json()
-    assert.equal((await look()).link.name, '골 작업 세션')
-    assert.equal(calls(), 1)
-    await wait(4300)
-    assert.equal((await look()).link.name, '골 작업 세션')
-    assert.equal(calls(), 1)
-    const headers = { 'content-type': 'application/json', 'x-playmaker-token': readFileSync(file + '.token', 'utf8'), origin: u.replace(/\/$/, '') }
-    assert.equal((await (await fetch(u + 'api/send', { method: 'POST', headers, body: JSON.stringify({ text: '확인' }) })).json()).ok, true)
-    await look()
-    assert.equal(calls(), 2)
-    await wait(4300)
-    await look()
-    assert.equal(calls(), 3)
-  } finally { p.kill() }
-})
+describe('웹 보드', { concurrency: 8 }, () => {
+  test('health: 골 폴더, 판, 받는 곳의 종류를 알려 준다', withServer({}, async s => {
+    const h = await (await fetch(s.url + 'api/health')).json()
+    assert.deepEqual([h.app, h.dir, h.host], ['playmaker', s.goal, 'paseo'])
+    assert.equal(h.v, JSON.parse(readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8')).version)
+  }))
 
-test('세션 목록: 한 번 못 읽으면 30초를 기다리지 않고 4초 뒤에 다시 묻는다', async () => {
-  const mark = join(tmp, 'failed-once'), flaky = join(tmp, 'paseo-flaky'), file = join(tmp, 'url3')
-  writeFileSync(flaky, `#!/bin/sh\n[ -e "${mark}" ] || { : > "${mark}"; exit 1; }\nexec "${fake}" "$@"\n`)
-  chmodSync(flaky, 0o755)
-  const wait = ms => new Promise(r => setTimeout(r, ms))
-  const p = spawn(process.execPath, [new URL('./server.mjs', import.meta.url).pathname, '--dir', goal, '--port', '4950', '--port-file', file, '--paseo', flaky, '--project', tmp, '--agent', 'aaaa1111-0000'], { stdio: 'ignore' })
-  try {
-    for (let i = 0; i < 50 && !(existsSync(file) && readFileSync(file, 'utf8')); i++) await wait(100)
-    const look = async () => (await fetch(readFileSync(file, 'utf8') + 'api/board')).json()
-    assert.equal((await look()).link, null)
-    await wait(4300)
-    assert.equal((await look()).link.name, '골 작업 세션')
-  } finally { p.kill() }
-})
+  test('board: 첫머리, 부탁, 단계 길, 같은 프로젝트의 열린 세션만', withServer({}, async s => {
+    const b = await s.board()
+    assert.equal(b.name, '설정 토글')
+    assert.equal(b.far, '2단계 중 1단계가 끝났습니다.')
+    assert.equal(b.you, '지금 답하실 부탁이 두 가지 있습니다.')
+    assert.deepEqual(b.openAsks.map(a => [a.id, a.n, a.day, a.answers.map(x => !!x.confirm)]), [['Q1', 0, '12월 30일', [true, false]], ['Q2', 1, '12월 30일', [false, false]]])
+    assert.deepEqual(b.steps.map(x => x.state), ['done', 'mine'])
+    assert.equal(b.link.name, '골 작업 세션')
+    assert.deepEqual(b.agents.map(a => [a.name, a.host]), [['골 작업 세션', 'claude'], ['코덱스 세션', 'codex']])
+    assert.ok(!JSON.stringify(b.actions).includes('승인하고 진행'))
+  }))
 
-test('페이지: 보이지 않는 탭은 묻지 않고, 다시 보이면 바로 묻는다', async () => {
-  const script = (await (await fetch(url)).text()).match(/<script>([\s\S]*)<\/script>/)[1]
-  const node = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : k === 'length' ? 0 : k === Symbol.iterator ? [][Symbol.iterator] : node), set: () => true, apply: () => node })
-  const on = {}, timers = [], asked = []
-  const document = { hidden: false, cookie: '', body: node, documentElement: node, activeElement: null, getElementById: () => node, querySelectorAll: () => [], querySelector: () => node, createElement: () => node, addEventListener: (k, f) => { (on[k] ??= []).push(f) } }
-  vm.runInNewContext(script, {
-    document, location: { search: '', href: url }, localStorage: { getItem: () => null, setItem() {} }, console, URLSearchParams, Date, setTimeout: () => 0,
-    addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }), setInterval: (f, ms) => { timers.push([ms, f]) },
-    fetch: path => { asked.push(path); return Promise.reject(new Error('시험')) },
-    ...Object.fromEntries(['vBoard', 'vList', 'vDone'].map(k => [k, node])),
+  test('파일이 그대로면 응답도 글자 하나 다르지 않다(2초마다 다시 그리지 않게)', withServer({}, async s => {
+    await s.board()
+    const a = await s.raw()
+    await wait(1100)
+    assert.equal(await s.raw(), a)
+    writeFileSync(join(s.goal, 'PLAN.md'), PLAN.replace('- [ ] M2-T3', '- [x] M2-T3'))
+    assert.notEqual(await s.raw(), a)
+  }))
+
+  test('쓰기 요청: 토큰이 없거나 다른 출처면 403', withServer({}, async s => {
+    for (const path of ['api/send', 'api/compose', 'api/link', 'api/unlock', 'api/quit']) {
+      assert.equal((await s.post(path, free, { 'x-playmaker-token': 'wrong' })).status, 403, path)
+      assert.equal((await s.post(path, free, { origin: 'http://evil.example' })).status, 403, path)
+    }
+    assert.equal(s.log(), '')
+  }))
+
+  test('답 보내기: 글은 서버가 만들고, 다른 에이전트가 아니라 사람의 글로 하던 일을 끊지 않게 보낸다', withServer({}, async s => {
+    assert.deepEqual(await (await s.post('api/send', both)).json(), { ok: true, to: '골 작업 세션' })
+    const log = s.log()
+    assert.ok(log.startsWith('AGENT=없음\n<aaaa1111-0000>\n<--no-wait>'))
+    assert.ok(log.includes('<--behavior>\n<steer>'))
+    assert.ok(log.includes(`골 폴더: ${s.goal}\n질문: Q1 지도를 유료로 쓸까요, 무료로 쓸까요?\n답: 무료 (하루 1,000번까지)\n질문: Q2 번호를 넣어 주세요.\n답: 했어요 (확인하고 이어 갑니다)`))
+    assert.ok(log.includes('goal-command.md의 `/goal` 줄을 답의 마지막 문단에'))
+  }))
+
+  test('--behavior를 모르는 옛 Paseo에는 빼고 보낸다', withServer({}, async s => {
+    writeFileSync(join(s.tmp, 'old'), '')
+    assert.equal((await (await s.post('api/send', free)).json()).ok, true)
+    assert.ok(!s.log().includes('--behavior'))
+  }))
+
+  test('Codex 세션을 골라 보내면 골을 다시 시작하는 문장이 Codex용으로 바뀐다', withServer({}, async s => {
+    const l = await (await s.post('api/link', { agentId: 'bbbb2222-0000', mode: 'user' })).json()
+    assert.equal(l.link.name, '코덱스 세션')
+    await s.post('api/send', free)
+    assert.ok(s.log().includes('<bbbb2222-0000>'))
+    assert.ok(s.log().includes('create_goal을 불러'))
+  }))
+
+  test('연결: auto는 살아 있는 연결을 바꾸지 않고, explicit과 user는 바꾼다', withServer({}, async s => {
+    await s.board()
+    assert.equal((await (await s.post('api/link', { agentId: 'bbbb2222-0000', mode: 'auto' })).json()).link.name, '골 작업 세션')
+    assert.equal((await (await s.post('api/link', { agentId: 'bbbb2222-0000', mode: 'explicit' })).json()).link.name, '코덱스 세션')
+    assert.equal((await (await s.post('api/link', { agentId: 'aaaa1111-0000', mode: 'user' })).json()).link.name, '골 작업 세션')
+  }))
+
+  test('보내면 잠긴다: 일하다 멈춘 것을 보기 전에는 끝났다고 하지 않고, 그동안 아무것도 보내지 않는다', withServer({}, async s => {
+    await s.board()
+    await s.post('api/send', free)
+    let b = await s.board()
+    assert.deepEqual([b.lock.to, b.lock.picks, b.lock.unsure], ['골 작업 세션', [{ id: 'Q1', label: '무료' }], false])
+    assert.deepEqual([b.steps[1].state, b.summary], ['mine', '골 2단계 중 1단계 끝 · 보낸 답 1 확인하는 중 · 남은 부탁 1'])
+    assert.equal(b.ended, null)
+    for (const o of [both, { kind: 'explain' }, { kind: 'task', ms: '2', i: 0, act: 0 }]) assert.match((await (await s.post('api/send', o)).json()).error, /답을 기다리는 중/)
+    s.agents('running'); await wait(4200)
+    b = await s.board()
+    assert.ok(b.lock, '일하는 동안 잠겨 있다')
+    s.agents('idle'); await wait(4200)
+    b = await s.board()
+    assert.equal(b.lock, null)
+    assert.equal(b.ended.how, 'ended')
+    assert.equal(s.log().split('AGENT=').length - 1, 1)
+  }))
+
+  test('잠금: 목록을 읽는 사이에 시작하고 끝난 짧은 답도 알아본다. 보낸 직후의 쉬는 상태는 끝난 것으로 보지 않는다', withServer({}, async s => {
+    await s.board()
+    await s.post('api/send', { kind: 'explain' })
+    s.agents('idle', { lastUserMessageAt: later(), updatedAt: later(900) })
+    assert.ok((await s.board()).lock, '아직 시작 전일 수 있다')
+    await wait(4200)
+    await s.board()
+    await wait(4200)
+    const b = await s.board()
+    assert.equal(b.lock, null)
+    assert.equal(b.ended.how, 'ended')
+  }))
+
+  test('잠금: 보낸 부탁이 기록에서 풀리면 세션이 계속 일해도 남은 부탁에 답할 수 있다', withServer({}, async s => {
+    await s.post('api/send', free)
+    s.agents('running')
+    assert.ok((await s.board()).lock)
+    writeFileSync(join(s.goal, 'PROGRESS.md'), PROGRESS.replace('- [!] Q1', '- [x] Q1'))
+    const b = await s.board()
+    assert.equal(b.lock, null)
+    assert.equal(b.ended.how, 'settled')
+    assert.deepEqual(b.openAsks.map(a => a.id), ['Q2'])
+    assert.equal((await (await s.post('api/send', { kind: 'answer', picks: [{ n: 1, id: 'Q2', label: '했어요' }] })).json()).ok, true)
+  }))
+
+  test('잠금은 사람이 풀 수 있고, 보내지 못했으면 잠그지 않는다', withServer({}, async s => {
+    await s.post('api/send', free)
+    await s.post('api/unlock', {})
+    assert.equal((await s.board()).lock, null)
+    writeFileSync(join(s.tmp, 'broken'), '')
+    assert.equal((await (await s.post('api/send', free)).json()).error, '보내지 못했습니다. Paseo가 켜져 있는지 본 뒤 다시 눌러 주세요.') // 원문은 로그에만 적는다
+    assert.equal((await s.board()).lock, null)
+  }))
+
+  test('두 번 눌러도 한 번만 간다', withServer({}, async s => {
+    const r = await Promise.all([s.post('api/send', free), s.post('api/send', free)].map(async p => (await p).json()))
+    assert.equal(r.filter(x => x.ok).length, 1)
+    assert.equal(s.log().split('AGENT=').length - 1, 1)
+  }))
+
+  test('긴 글을 말없이 자르지 않는다. 한도를 넘으면 알리고 보내지 않는다', withServer({}, async s => {
+    const long = '가'.repeat(9000) + '끝'
+    assert.equal((await (await s.post('api/send', { kind: 'task', ms: '2', i: 0, text: long })).json()).ok, true)
+    assert.ok(s.log().includes(long))
+    await s.post('api/unlock', {})
+    const r = await (await s.post('api/send', { kind: 'task', ms: '2', i: 0, text: '나'.repeat(20001) })).json()
+    assert.match(r.error, /너무 길어 보내지 않았습니다/)
+    assert.ok(!s.log().includes('나나나'))
+  }))
+
+  test('그사이 풀린 부탁, 없는 답, 빈 글, 모르는 요청은 보내지 않는다', withServer({}, async s => {
+    for (const [o, re] of [[{ kind: 'answer', picks: [{ n: 0, id: 'Q9', label: '무료' }] }, /풀린 부탁/], [{ kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '공짜' }] }, /답이 바뀌어/], [{ kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '무료', on: '지도를 바꿀까요?' }] }, /부탁이 바뀌어/], [{ kind: 'task', ms: '2', i: 0, act: 2, label: '보류', on: '다른 작업' }, /작업이 바뀌어/], [{ kind: 'task', ms: '2', i: 0, act: 2, label: '이것부터 해' }, /작업이 바뀌어/], [{ kind: 'answer', picks: [] }, /고른 답이 없습니다/], [{ kind: 'task', ms: '2', i: 0, text: '   ' }, /비어 있습니다/], [{ kind: 'task', ms: '9', i: 0, act: 0 }, /작업이 바뀌어/], [{ kind: '이상한 것' }, /알 수 없는 요청/]]) {
+      assert.match((await (await s.post('api/send', o)).json()).error, re)
+    }
+    assert.equal(s.log(), '')
+    assert.equal((await s.board()).lock, null)
+  }))
+
+  test('연결된 대화가 없으면 보내지 않고 같은 글을 돌려준다', withServer({ paseo: false }, async s => {
+    const b = await s.board()
+    assert.deepEqual([b.host, b.link, b.agents], ['none', null, []])
+    assert.match((await (await s.post('api/send', free)).json()).error, /연결된 대화가 없어/)
+    const r = await (await s.post('api/compose', free)).json()
+    assert.ok(r.text.includes('답: 무료 ('))
+    assert.ok(r.text.includes('`/goal` 줄을 답의 마지막 문단에'))
+  }))
+
+  test('루프: 이 골의 LOOP.md만 붙이고, 깨진 형식이면 루프 표시만 빠진다', withServer({}, async s => {
+    const LOOP = v => `# 저널\n\n- status: active\n- prd: PRD/01_PRD.md / validation: ${v}\n\n## 회차 3 — 2026-10-21\n- 검증: 통과 4/6\n- 사다리 단계: 2\n- 판정: 계속\n`
+    assert.equal((await s.board()).loop, undefined)
+    writeFileSync(join(s.tmp, 'LOOP.md'), LOOP('goal/VALIDATION.md'))
+    assert.equal((await s.board()).loopInfo, '루프 회차 3 · 검증 4/6 · 사다리 2단')
+    writeFileSync(join(s.tmp, 'LOOP.md'), LOOP('other/VALIDATION.md'))
+    assert.equal((await s.board()).loop, undefined)
+    writeFileSync(join(s.goal, 'LOOP.md'), '아무 형식 없는 메모\n- 그냥 목록\n')
+    const b = await s.board()
+    assert.deepEqual([b.error, b.loop, b.milestones.length], [undefined, undefined, 2])
+  }))
+
+  test('세션 목록: 조용할 때는 자주 묻지 않고, 보낸 뒤에는 바로 다시 묻는다', withServer({}, async s => {
+    const ls = () => s.calls().filter(x => x === 'ls').length
+    await s.board(); await wait(4300); await s.board()
+    assert.equal(ls(), 1)
+    await s.post('api/send', { kind: 'explain' }) // 보내기 직전에 지금 상태를 한 번 더 본다
+    await s.board()
+    assert.equal(ls(), 3)
+    await wait(4300); await s.board()
+    assert.equal(ls(), 4)
+  }))
+
+  test('세션 목록: 느릴 때 여러 화면이 함께 물어도 한 번만 묻는다. 늦게 온 옛 목록이 새 목록을 덮지 않는다', withServer({}, async s => {
+    writeFileSync(join(s.tmp, 'slow-ls'), '')
+    await Promise.all([s.board(), s.board(), s.board(), s.board()])
+    assert.equal(s.calls().filter(x => x === 'ls').length, 1)
+  }))
+
+  test('연결된 대화는 오래 쉬어 닫혀도, 다른 폴더에 있어도 그대로 받는다. 새 세션이 저절로 자리를 빼앗지 않는다', withServer({}, async s => {
+    s.agents('closed')
+    assert.deepEqual([(await s.board()).link.name, (await s.board()).link.status], ['골 작업 세션', 'closed'])
+    assert.equal((await (await s.post('api/link', { agentId: 'bbbb2222-0000', mode: 'auto' })).json()).link.name, '골 작업 세션')
+    assert.equal((await (await s.post('api/send', free)).json()).to, '골 작업 세션')
+    assert.ok(s.log().includes('<aaaa1111-0000>'))
+    await s.post('api/unlock', {})
+    assert.equal((await (await s.post('api/link', { agentId: 'cccc3333-0000', mode: 'explicit' })).json()).link.name, '남의 폴더')
+    assert.equal((await (await s.post('api/send', free)).json()).to, '남의 폴더')
+  }))
+
+  test('시간이 다 되도록 끝나지 않은 전송: 보냈다고도 못 보냈다고도 하지 않고, 잠가 두어 두 번 가지 않게 한다', withServer({ extra: ['--send-ms', '700'] }, async s => {
+    writeFileSync(join(s.tmp, 'hang'), '')
+    assert.equal((await (await s.post('api/send', free)).json()).ok, true)
+    assert.equal((await s.board()).lock.unsure, true)
+    assert.match((await (await s.post('api/send', free)).json()).error, /기다리는 중이라 보내지 않았습니다/)
+    assert.equal(s.log().split('AGENT=').length - 1, 1)
+  }))
+
+  test('잠금: 1분이 지나도 일하는 중인 답은 풀지 않는다. 끝난 것을 못 봤으면 풀되 끝났다고 하지 않는다', withServer({ extra: ['--wait-ms', '300'] }, async s => {
+    s.agents('running'); await s.post('api/send', free); await wait(500)
+    assert.ok((await s.board()).lock, '답을 보낸 대화가 일하는 중이다')
+    await s.post('api/unlock', {})
+    await s.post('api/send', { kind: 'explain' }); await wait(500) // 일하던 대화에 끼워 넣은 질문은 언제 끝났는지 알 수 없다
+    let b = await s.board()
+    assert.deepEqual([b.lock, b.ended.how], [null, 'unknown'])
+    s.agents('idle'); await s.post('api/send', free); await wait(500)
+    b = await s.board()
+    assert.deepEqual([b.lock, b.ended.how], [null, 'unknown'])
+  }))
+
+  test('잠금: Codex에는 끝난 것을 볼 길이 없다. 답은 풀릴 때까지 잠그고, 물은 글은 1분 뒤 푼다', withServer({ paseo: false, extra: ['--codex', '/usr/bin/true', '--thread', 'thread-1', '--wait-ms', '300'] }, async s => {
+    await s.post('api/send', free); await wait(500)
+    assert.ok((await s.board()).lock)
+    await s.post('api/unlock', {})
+    await s.post('api/send', { kind: 'explain' }); await wait(500)
+    const b = await s.board()
+    assert.deepEqual([b.lock, b.ended.how], [null, 'unknown'])
+  }))
+
+  test('잠금: 기록이 잠시 비거나 부탁이 안 보여도 풀렸다고 하지 않는다', withServer({}, async s => {
+    await s.post('api/send', free)
+    s.agents('running')
+    for (const text of ['', PROGRESS.replace(/## 부탁[\s\S]*?## 현재 골/, '## 현재 골')]) {
+      writeFileSync(join(s.goal, 'PROGRESS.md'), text)
+      assert.ok((await s.board()).lock)
+    }
+    writeFileSync(join(s.goal, 'PROGRESS.md'), PROGRESS)
+    assert.ok((await s.board()).lock)
+  }))
+
+  test('잠금: 미룬 답과 "아직 필요한지"도 받은 쪽이 기록에 적으면 풀려 남은 부탁에 답할 수 있다', withServer({}, async s => {
+    s.agents('running')
+    await s.post('api/send', { kind: 'answer', picks: [{ n: 1, id: 'Q2', label: '나중에 할게요' }] })
+    assert.ok((await s.board()).lock)
+    writeFileSync(join(s.goal, 'PROGRESS.md'), PROGRESS.replace('  - 방법:', '  - 이유: 2026-12-31에 나중에 하기로 했습니다.\n  - 방법:'))
+    let b = await s.board()
+    assert.deepEqual([b.lock, b.ended.how, b.openAsks.length], [null, 'checked', 2])
+    await s.post('api/send', { kind: 'still', n: 1, id: 'Q2' })
+    assert.ok((await s.board()).lock)
+    writeFileSync(join(s.goal, 'PROGRESS.md'), PROGRESS.replace('- [!] Q2', '- [x] Q2'))
+    b = await s.board()
+    assert.deepEqual([b.lock, b.ended.how], [null, 'settled'])
+    assert.equal((await (await s.post('api/send', free)).json()).ok, true)
+  }))
+
+  test('조각 사이에 걸친 한글도 그대로 간다', withServer({}, async s => {
+    const body = Buffer.from(JSON.stringify({ kind: 'task', ms: '2', i: 0, text: '가나다' })), cut = body.indexOf(Buffer.from('나')) + 1
+    const { port } = new URL(s.url)
+    const answer = await new Promise(ok => {
+      const c = connect(Number(port), '127.0.0.1', async () => {
+        c.write(`POST /api/compose HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nx-playmaker-token: ${s.token}\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n`)
+        c.write(body.subarray(0, cut)); await wait(80); c.write(body.subarray(cut))
+      })
+      let out = ''
+      c.setEncoding('utf8'); c.on('data', x => { out += x }); c.on('end', () => ok(out))
+    })
+    assert.ok(answer.includes('가나다'))
+  }))
+
+  test('주소: localhost로 열어도 보낼 수 있고, 다른 이름으로 온 요청에는 기록도 토큰도 주지 않으며, 이상한 주소에도 꺼지지 않는다', withServer({}, async s => {
+    const { port } = new URL(s.url)
+    const get = (path, host) => new Promise((ok, fail) => request({ port, host: '127.0.0.1', path, headers: { host } }, res => { let t = ''; res.on('data', x => { t += x }); res.on('end', () => ok({ code: res.statusCode, to: res.headers.location, text: t })) }).on('error', fail).end())
+    assert.equal((await get('/', `localhost:${port}`)).code, 200)
+    assert.equal((await (await fetch(`http://localhost:${port}/api/compose`, { method: 'POST', headers: { 'x-playmaker-token': s.token, origin: `http://localhost:${port}` }, body: JSON.stringify(free) })).json()).text.includes('답: 무료'), true)
+    for (const path of ['/', '/api/board']) assert.deepEqual(await get(path, 'evil.example'), { code: 302, to: s.url, text: '' })
+    assert.equal((await get('//', `127.0.0.1:${port}`)).code, 500)
+    assert.equal((await s.board()).name, '설정 토글')
+  }))
+
+  test('골 폴더를 옮겼으면 영어 오류가 아니라 무엇을 하면 되는지 알린다', withServer({}, async s => {
+    rmSync(join(s.goal, 'PLAN.md'))
+    assert.match((await s.board()).error, /PLAN\.md나 PROGRESS\.md를 찾지 못했습니다.*\/playmaker web/)
+    assert.match((await (await s.post('api/send', free)).json()).error, /찾지 못했습니다/)
+  }))
+
+  test('세션 목록: 한 번 못 읽으면 30초를 기다리지 않고 4초 뒤에 다시 묻는다', withServer({}, async s => {
+    writeFileSync(join(s.tmp, 'agents.json'), '아직 준비 안 됨')
+    assert.equal((await s.board()).link, null)
+    s.agents(); await wait(4300)
+    assert.equal((await s.board()).link.name, '골 작업 세션')
+  }))
+
+  test('포트가 스무 개 넘게 차 있어도 켜진다', async () => {
+    const from = 5600, busy = await Promise.all(Array.from({ length: 21 }, (_, i) => new Promise(ok => { const c = createServer().on('error', () => ok(null)).listen(from + i, '127.0.0.1', () => ok(c)) })))
+    try {
+      await withServer({ extra: ['--port', String(from)] }, async s => {
+        const { port } = new URL(s.url)
+        assert.ok(Number(port) < from || Number(port) > from + 20)
+        assert.equal((await (await s.post('api/send', free)).json()).ok, true)
+      })()
+    } finally { busy.forEach(c => c?.close()) }
   })
-  const everyTwoSeconds = timers.find(([ms]) => ms === 2000)[1]
-  assert.deepEqual(asked, ['api/board'])
-  document.hidden = true
-  everyTwoSeconds(); on.visibilitychange.forEach(f => f())
-  assert.equal(asked.length, 1)
-  document.hidden = false
-  on.visibilitychange.forEach(f => f())
-  assert.equal(asked.length, 2)
-  everyTwoSeconds()
-  assert.equal(asked.length, 3)
+
+  test('quit: 스스로 꺼진다(새 판으로 바꿀 때)', withServer({}, async s => {
+    await s.post('api/quit', {})
+    for (let i = 0; i < 40 && s.child.exitCode === null; i++) await wait(50)
+    assert.equal(s.child.exitCode, 0)
+  }))
+
+  test('페이지: 토큰과 서버 표시가 심겨 있고, 보이지 않는 탭은 묻지 않으며, 다시 보이면 바로 묻는다', withServer({}, async s => {
+    const html = await (await fetch(s.url)).text()
+    assert.ok(html.includes(s.token) && !html.includes('__TOKEN__') && !html.includes('__BOOT__'))
+    const script = html.match(/<script>([\s\S]*)<\/script>/)[1]
+    const node = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : k === 'length' ? 0 : k === Symbol.iterator ? [][Symbol.iterator] : node), set: () => true, apply: () => node })
+    const on = {}, timers = [], asked = []
+    const document = { hidden: false, cookie: '', body: node, documentElement: node, activeElement: null, getElementById: () => node, querySelectorAll: () => [], querySelector: () => node, createElement: () => node, addEventListener: (k, f) => { (on[k] ??= []).push(f) } }
+    vm.runInNewContext(script, {
+      document, location: { search: '', href: s.url, reload() {} }, console, URLSearchParams, Date, setTimeout: () => 0, clearTimeout() {}, matchMedia: () => ({ matches: true, addEventListener() {} }), innerWidth: 1200, innerHeight: 800, scrollTo() {}, scrollY: 0, navigator: {},
+      setInterval: (f, ms) => { timers.push([ms, f]) }, fetch: path => { asked.push(path); return Promise.reject(new Error('시험')) },
+    })
+    const everyTwoSeconds = timers.find(([ms]) => ms === 2000)[1]
+    assert.deepEqual(asked, ['api/board'])
+    document.hidden = true
+    everyTwoSeconds(); on.visibilitychange.forEach(f => f())
+    assert.equal(asked.length, 1)
+    document.hidden = false
+    on.visibilitychange.forEach(f => f())
+    assert.equal(asked.length, 2)
+    everyTwoSeconds()
+    assert.equal(asked.length, 3)
+  }))
 })

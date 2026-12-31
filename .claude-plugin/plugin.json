@@ -1,7 +1,7 @@
 {
   "name": "playmaker",
   "version": "0.3.2",
-  "description": "Live goal board for Claude Code — a mod pane that reads goaljaby's PLAN.md/PROGRESS.md and shows waiting · doing · done task cards with milestone tags and human-wait markers. Press a card to send the session a ready-made instruction (approve, ask progress, hold, or your own words). Hosts without panes (Paseo, headless) get a live local web board; Paseo opens it as a tab automatically.",
+  "description": "Live goal board for Claude Code — a mod pane that reads goaljaby's goal folder and opens on what needs you: plain-language requests with answers you can press, how far the goal has come, and a waiting · doing · done task board one tab away. Answers and card actions go straight into the session. Hosts without panes (Paseo, headless) get the same board as a local web page; Paseo opens it as a tab automatically.",
   "author": {
     "name": "fivetaku",
     "url": "https://github.com/fivetaku"

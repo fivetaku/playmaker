@@ -1,167 +1,16 @@
-import { test, expect, describe } from 'claude-code/testing'
-import { about, blockedGate, loopLine, parseAcceptance, parseBlocked, parseBoard, parseLoop, summaryLine, summaryText } from './hooks/parse'
-
-// ── fixtures ────────────────────────────────────────────────
-// goaljaby 0.7+ 체크리스트 형식
-const PLAN_NEW = `# PLAN
-## 마일스톤 1: 스캐폴딩
-- 범위(Scope): 프로젝트 생성, DB 스키마
-- 완료 조건: 빌드 통과
-
-작업 (상태: \`[ ]\` 대기 · \`[>]\` 진행 · \`[x]\` 완료 · \`[!]\` 사람 대기)
-- [x] M1-T1: 프로젝트를 생성한다
-- [x] M1-T2: DB 스키마를 만든다
-
-## 마일스톤 2: 인증
-- 범위(Scope): OAuth, 승인 게이트
-- [>] M2-T1: OAuth 콜백을 연결한다
-- [!] M2-T2: 운영자 승인 계정을 기다린다
-- [ ] M2-T3: 마일스톤 검증을 실행한다
-
-## 마일스톤 3: 배포
-- [ ] M3-T1: 배포 설정을 만든다
-`
-const PROGRESS_NEW = `# PROGRESS
-## 현재 골
-인증까지 붙인 MVP를 배포한다.
-## 현재 마일스톤
-M2 인증
-## 완료
-- **M1 스캐폴딩** (2026-10-13)
-## 마지막 검증 결과
-
-\`\`\`text
-2026-10-13 npm run build 통과
-\`\`\`
-## 실패 시도
-- (없음)
-`
-
-// goaljaby 0.6 형식 (체크리스트 없음) + 병렬 진행·사람 대기 (tesladesk media-path-fix 패턴)
-const PLAN_LEGACY = `# PLAN
-## 마일스톤 1: 송신 위임
-- 범위(Scope): 위임 로직, 후보 완화(prflx, 주소 없음)
-- 완료 조건: 테스트 통과
-## 마일스톤 2: 실차 기록
-- 범위(Scope): 화면 표시 확인, 3초 측정
-## 마일스톤 3: 네트워크 스파이크
-- 범위(Scope): S1 인터넷 공유, S2 별칭 유지
-## 마일스톤 4: 배포
-- 범위(Scope): 서명, 설치
-`
-const PROGRESS_LEGACY = `# PROGRESS
-## 현재 골
-실차에서 3초 안에 화면이 뜬다.
-## 현재 마일스톤
-M2 실차 기록 — 화면 표시 확인 완료, 3초 기준은 사람 측정 대기. M3 — S1은 사용자 동석 대기.
-## 완료
-- **M1 송신 위임** (2026-09-14)
-  - WebRTCTransport.swift 수정
-  - 관련 테스트 추가
-- 메모: 배포 체크리스트는 나중에 정리
-## 실패 시도
-- 1차: ICE 후보 누락
-`
-
-// 사람이 손으로 쓴 표 형식 PLAN (tesladesk PRD 패턴)
-const PLAN_TABLE = `# PLAN
-## 마일스톤과 통과 조건
-| 단계 | 허용 범위 | 통과 조건 | 책임 |
-|---|---|---|---|
-| M1a 최소 진단 준비 | 설정 후보, 진단 페이지·타이머 | 테스트 | 에이전트 |
-| M1b 사람 수행 실차 진단 | 핫스팟 확인 | 원자료 | 사람 |
-`
-
-// canonical + ### 헤딩 혼합
-const PLAN_MIXED = `# PLAN
-## 마일스톤 1: 기본
-- [x] M1-T1: 기본 작업
-### M2 추가 작업
-- [>] M2-T1: 추가 작업을 한다
-`
-
-describe('parser', () => {
-  test('체크리스트 마커 4종 → 상태 4종, 마일스톤 상태는 작업에서', () => {
-    const b = parseBoard('/g', PLAN_NEW, PROGRESS_NEW, 0)
-    expect(b.milestones.map(m => m.status)).toEqual(['done', 'current', 'todo'])
-    expect(b.milestones[1].tasks.map(t => t.state)).toEqual(['doing', 'waiting', 'todo'])
-    expect(b.milestones[1].tasks[0].id).toBe('M2-T1')
-    expect(b.milestones[1].waiting).toBe(true)
-    expect(b.milestones.every(m => m.source === 'checklist')).toBe(true)
-    expect(b.mismatch).toEqual([])
-    expect(summaryLine(b)).toBe('골 1/3 · 진행 M2 · 작업 2/6 · ⏸ 사람 대기 1')
-  })
-
-  test('최근 검증: 코드 펜스를 건너뛰고 실제 내용', () => {
-    expect(parseBoard('/g', PLAN_NEW, PROGRESS_NEW, 0).lastValidation).toBe('2026-10-13 npm run build 통과')
-  })
-
-  test('실패 시도 "(없음)"은 0건', () => {
-    expect(parseBoard('/g', PLAN_NEW, PROGRESS_NEW, 0).failed).toBe(0)
-  })
-
-  test('PROGRESS는 완료라는데 체크리스트가 남으면 불일치 표시', () => {
-    const p = PROGRESS_NEW.replace('- **M1 스캐폴딩** (2026-10-13)', '- **M1 스캐폴딩** (2026-10-13)\n- **M2 인증** 완료')
-    const b = parseBoard('/g', PLAN_NEW, p, 0)
-    expect(b.milestones[1].status).toBe('current')
-    expect(b.mismatch.join()).toContain('M2: PROGRESS는 완료')
-  })
-
-  test('기존 형식: 완료 하위 항목, 병렬 진행, 사람 대기 추정', () => {
-    const b = parseBoard('/g', PLAN_LEGACY, PROGRESS_LEGACY, 0)
-    expect(b.milestones.map(m => m.status)).toEqual(['done', 'current', 'current', 'todo'])
-    expect(b.milestones[0].tasks.map(t => t.text)).toEqual(['WebRTCTransport.swift 수정', '관련 테스트 추가'])
-    expect(b.milestones[1].tasks.map(t => t.state)).toEqual(['waiting', 'waiting'])
-    expect(b.milestones[1].tasks[0].inferred).toBe(true)
-    expect(b.milestones[3].tasks.map(t => t.text)).toEqual(['서명', '설치'])
-    expect(b.failed).toBe(1)
-    expect(summaryLine(b)).toContain('진행 M2·M3')
-  })
-
-  test('산문 속 마일스톤 이름만으로 완료 판정하지 않음', () => {
-    // 완료 섹션 "- 메모: 배포 체크리스트는..."에 '배포'가 있지만 M4는 완료가 아님
-    expect(parseBoard('/g', PLAN_LEGACY, PROGRESS_LEGACY, 0).milestones[3].status).toBe('todo')
-  })
-
-  test('범위의 괄호 안 쉼표는 자르지 않음', () => {
-    expect(parseBoard('/g', PLAN_LEGACY, '', 0).milestones[0].tasks.map(t => t.text)).toEqual(['위임 로직', '후보 완화(prflx, 주소 없음)'])
-  })
-
-  test('표 형식 PLAN: 마일스톤과 허용 범위 열', () => {
-    const b = parseBoard('/g', PLAN_TABLE, '', 0)
-    expect(b.milestones.map(m => m.id)).toEqual(['1a', '1b'])
-    expect(b.milestones[0].tasks.map(t => t.text)).toEqual(['설정 후보', '진단 페이지·타이머'])
-  })
-
-  test('마일스톤 설명: 목적 줄 우선, 없으면 범위 / 골 문장은 PROGRESS 없으면 PLAN 목표', () => {
-    const plan = PLAN_NEW.replace('## 마일스톤 1: 스캐폴딩\n', '# 목표 자리\n## 목표\n\n로그인되는 MVP를 배포한다.\n\n## 마일스톤 1: 스캐폴딩\n- 목적: 나머지 작업이 올라갈 빈 프로젝트를 만든다\n')
-    const b = parseBoard('/g', plan, '', 0)
-    expect(b.goal).toBe('로그인되는 MVP를 배포한다.')
-    expect(b.milestones[0].purpose).toBe('나머지 작업이 올라갈 빈 프로젝트를 만든다')
-    expect(b.milestones[0].doneWhen).toBe('빌드 통과')
-    expect(about(b.milestones[0])).toBe('나머지 작업이 올라갈 빈 프로젝트를 만든다')
-    expect(about(b.milestones[1])).toBe('OAuth, 승인 게이트')
-    expect(about(b.milestones[2])).toBe('')
-    expect(summaryText(b)).toContain('> 나머지 작업이 올라갈 빈 프로젝트를 만든다')
-  })
-
-  test('canonical + ### 혼합: 둘 다 찾고 ### 아래 체크리스트도 읽음', () => {
-    const b = parseBoard('/g', PLAN_MIXED, '', 0)
-    expect(b.milestones.map(m => m.id)).toEqual(['1', '2'])
-    expect(b.milestones[1].tasks[0].state).toBe('doing')
-    expect(b.milestones[0].tasks.length).toBe(1)
-  })
-})
+import { test, expect, describe, mock } from 'claude-code/testing'
+import { AC_JSON, BLOCKED_PROGRESS, GOAL_COMMAND, LOOP, LOOP_BROKEN, LOOP_DONE, LOOP_GATE, PLAN_ASK, PLAN_LEGACY, PLAN_NEW, PROGRESS_ASK, PROGRESS_LEGACY, PROGRESS_NEW } from './tests/fixtures'
 
 // ── engine mocks ────────────────────────────────────────────
-function mockEngine(on: any, files: Record<string, string>, mtime = 100) {
+// clock: false면 시계를 흉내 내지 않는다(mock.clock을 쓰는 시험)
+function mockEngine(on: any, files: Record<string, string>, mtime: number | ((path: string) => number) = 100, clock = true) {
   const opened: string[] = []
   on('session.cwd', () => ({ value: '/w' }))
   on('fs.exists', ($: any, e: any) => ({ value: e.path in files }))
   on('fs.read', ($: any, e: any) => ({ value: files[e.path] }))
-  on('fs.stat', ($: any, e: any) => ({ value: { kind: 'file', size: (files[e.path] ?? '').length, mtimeMs: mtime, isLink: false } }))
+  on('fs.stat', ($: any, e: any) => ({ value: { kind: 'file', size: (files[e.path] ?? '').length, mtimeMs: typeof mtime === 'number' ? mtime : mtime(e.path), isLink: false } }))
   on('fs.list', ($: any, e: any) => ({ value: e.path === '/w' ? [{ name: 'node_modules', kind: 'dir', size: 0 }, { name: 'goal', kind: 'dir', size: 0 }] : [] }))
-  on('clock.now', () => ({ value: 1 }))
+  if (clock) on('clock.now', () => ({ value: 1 }))
   on('ui.open', ($: any, e: any) => { opened.push(e.id); return { value: { isPlaced: true } } })
   return opened
 }
@@ -178,10 +27,10 @@ test('명령: 자동 탐색 + 작업 단위 요약', async ($, on) => {
   const opened = mockEngine(on, NEW)
   const r: any = await $.command.run(RUN)
   const text = JSON.stringify(r)
-  expect(text).toContain('골 1/3 · 진행 M2')
+  expect(text).toContain('**3단계 중 1단계가 끝났습니다. 확인이 필요한 기록이 있습니다.**')
   expect(text).toContain('▶️ M2-T1: OAuth 콜백을 연결한다')
   expect(text).toContain('⏸️ M2-T2')
-  expect(text).toContain('| 대기 (2) | 진행 (2) | 완료 (2) |')
+  expect(text).toContain('✅ 1. 스캐폴딩')
   expect(opened).toEqual(['playmaker'])
 })
 
@@ -209,9 +58,10 @@ test('Paseo 감지: /playmaker는 한 줄 요약 + 탭 열기 (표는 웹 탭이
     return { value: { content: [{ type: 'text', text }], isError: false } }
   })
   const text = JSON.stringify(await $.command.run(RUN))
-  expect(text).toContain('골 1/3 · 진행 M2')
+  expect(text).toContain('**3단계 중 1단계가 끝났습니다. 확인이 필요한 기록이 있습니다.**')
+  expect(text).toContain('확인할 기록: 운영자 승인 계정을 기다린다')
   expect(text).toContain('playmaker 탭에 있습니다 (새로 열었음)')
-  expect(text).not.toContain('| 대기 (')
+  expect(text).not.toContain('어디까지 왔나')
   expect(calls).toEqual(['paseo/browser_list_tabs', 'paseo/browser_new_tab'])
 })
 
@@ -240,7 +90,7 @@ test('명령 web: 서버 실패 시 원인 출력', async ($, on) => {
 test('명령: commands/playmaker.md로 들어온 이름(playmaker:playmaker)도 보드를 연다', async ($, on) => {
   const opened = mockEngine(on, NEW)
   const text = JSON.stringify(await $.command.run({ ...RUN, command: 'playmaker:playmaker' }))
-  expect(text).toContain('골 1/3 · 진행 M2')
+  expect(text).toContain('3단계 중 1단계가 끝났습니다')
   expect(opened).toEqual(['playmaker'])
 })
 
@@ -248,78 +98,10 @@ test('명령: 골 폴더 없음', async ($, on) => {
   mockEngine(on, {})
   expect(JSON.stringify(await $.command.run(RUN))).toContain('골 폴더를 찾지 못했습니다')
 })
-
-for (const surface of ['terminal', 'desktop'] as const) {
-  describe(surface, () => {
-    test('넓은 폭: 대기 · 진행 · 완료 3열', async ($, on) => {
-      mockEngine(on, NEW)
-      await $.command.run(RUN)
-      const ui: any = await $.ui.mount(pane(surface, 90))
-      expect(await ui.find({ type: 'Text', text: /^대기 \(2\)$/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /^진행 \(2\)$/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /^완료 \(2\)$/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /▶ \[M2\] OAuth 콜백을 연결한다/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /⏸ \[M2\] 운영자 승인 계정을 기다린다/ })).toBeDefined()
-      expect(JSON.stringify(await ui.drawn())).toContain('"flexDirection":"row"')
-    })
-
-    test('좁은 폭: 진행 → 대기 → 완료 세로 순서', async ($, on) => {
-      mockEngine(on, NEW)
-      await $.command.run(RUN)
-      const ui: any = await $.ui.mount(pane(surface, 50))
-      const tree = JSON.stringify(await ui.drawn())
-      const i = (s: string) => tree.indexOf(s)
-      // 열 제목은 자식 노드로 나뉘므로 정확히 일치하는 라벨 노드 위치를 비교
-      expect(i('"진행"')).toBeGreaterThan(-1)
-      expect(i('"진행"')).toBeLessThan(i('"대기"'))
-      expect(i('"대기"')).toBeLessThan(i('"완료 ("')) // 접힌 완료 열 제목은 한 노드
-      expect(tree).not.toContain('"flexDirection":"row","children":[{"type":"Box","props":{"flexDirection":"column","width":"33%"')
-    })
-
-    test('완료는 접혀 있다가 펼치기 버튼으로 카드 표시', async ($, on) => {
-      mockEngine(on, NEW)
-      await $.command.run(RUN)
-      const ui: any = await $.ui.mount(pane(surface, 90))
-      expect(await ui.find({ type: 'Text', text: /✓ M1 2건/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /DB 스키마를 만든다/ })).toBeUndefined()
-      await ui.press({ key: 'done' })
-      expect(await ui.find({ type: 'Text', text: /✓ \[M1\] DB 스키마를 만든다/ })).toBeDefined()
-    })
-
-    test('마일스톤별 보기: 체크리스트', async ($, on) => {
-      mockEngine(on, NEW)
-      await $.command.run(RUN)
-      const ui: any = await $.ui.mount(pane(surface, 90))
-      await ui.press({ key: 'view' })
-      expect(await ui.find({ type: 'Text', text: /⏸ M2 인증 \(0\/3\)/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /\[>\] M2-T1: OAuth/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /\[!\] M2-T2/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /M1-T1/ })).toBeUndefined() // 완료 마일스톤은 접힘
-    })
-
-    test('기존 형식 골: 추정 표시 안내', async ($, on) => {
-      mockEngine(on, LEGACY)
-      await $.command.run(RUN)
-      const ui: any = await $.ui.mount(pane(surface, 90))
-      expect(await ui.find({ type: 'Text', text: /⏸ \[M2\] 3초 측정/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /추정했습니다/ })).toBeDefined()
-    })
-
-    test('band 한 줄 요약', async ($, on) => {
-      mockEngine(on, NEW)
-      on('ui.render', { component: 'AbovePrompt' }, ($: any, e: any) => { const { Text } = $.ui.resolve(e); return <Text>engine-base</Text> })
-      await $.command.run(RUN)
-      const ui: any = await $.ui.mount({ plugin: 'playmaker', surface, component: 'AbovePrompt', props: { hasSurvey: false, isWorking: true, maxRows: 3, bodyColumns: 80 } as any })
-      expect(await ui.find({ type: 'Text', text: /골 1\/3 · 진행 M2 · 작업 2\/6 · ⏸ 사람 대기 1/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /engine-base/ })).toBeDefined()
-    })
-  })
-}
-
 test('band: 골이 없으면 엔진 기본만', async ($, on) => {
   on('ui.render', { component: 'AbovePrompt' }, ($: any, e: any) => { const { Text } = $.ui.resolve(e); return <Text>engine-base</Text> })
   const ui: any = await $.ui.mount({ plugin: 'playmaker', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false, maxRows: 3, bodyColumns: 80 } as any })
-  expect(await ui.find({ type: 'Text', text: /골 \d/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /골 \d단계/ })).toBeUndefined()
 })
 
 const START = { cwd: '/w', surface: 'terminal', isInteractive: true } as any
@@ -338,7 +120,7 @@ for (const c of [
     await $.session.start(START)
     expect(opened.length).toBe(c.opens ? 1 : 0)
     const ui: any = await $.ui.mount({ plugin: 'playmaker', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false, maxRows: 3, bodyColumns: 80 } as any })
-    const band = await ui.find({ type: 'Text', text: /골 \d\/3/ })
+    const band = await ui.find({ type: 'Text', text: /골 \d단계/ })
     if (c.opens) expect(band).toBeDefined(); else expect(band).toBeUndefined()
   })
 }
@@ -357,43 +139,459 @@ for (const c of [
   })
 }
 
-test('터미널 카드 누르기: 아래에 행동 줄이 펼쳐지고, 버튼으로 이 세션에 지시, 답이 끝날 때까지 잠금', async ($, on) => {
+const ASK = { '/w/goal/PLAN.md': PLAN_ASK, '/w/goal/PROGRESS.md': PROGRESS_ASK, '/w/goal/goal-command.md': GOAL_COMMAND }
+const BAND = { plugin: 'playmaker', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: true, maxRows: 3, bodyColumns: 80 } as any } as const
+const base = (on: any) => on('ui.render', { component: 'AbovePrompt' }, ($: any, e: any) => { const { Text } = $.ui.resolve(e); return <Text>engine-base</Text> })
+const catchPrompts = (on: any) => {
+  const sent: any[] = []
+  on('prompt.submit', ($: any, e: any) => { sent.push(e); return { text: e.text } })
+  return sent
+}
+const turn = async ($: any, turnId: string, text: string, agentId?: string) => {
+  await $.turn.start({ text, turnId, ...(agentId ? { agentId } : {}) })
+  return () => $.turn.complete({ turnId, answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer', ...(agentId ? { agentId } : {}) } as any)
+}
+const seen = async (ui: any) => JSON.stringify(await ui.drawn())
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  describe(`${surface} 한눈에`, () => {
+    test('늘 한눈에로 열고, 첫머리 → 내 차례 → 어디까지 왔나 순서로 보인다', async ($, on) => {
+      mockEngine(on, ASK)
+      await $.command.run(RUN)
+      const ui: any = await $.ui.mount(pane(surface, 80))
+      const t = await seen(ui)
+      const order = ['주차 안내 앱', '2단계 중 1단계가 끝났습니다.', '지금 답하실 부탁이 두 가지 있습니다.', '내 차례 2', '지도를 유료와 무료 중', '유료는 매달 9달러가 듭니다.', '시험 문자를 받을 번호를', '어디까지 왔나', '기본 틀 만들기', '내 답을 기다림', '다 되면'].map(x => t.indexOf(x))
+      expect(order.every(i => i >= 0)).toBe(true)
+      expect([...order].sort((a, b) => a - b)).toEqual(order)
+      expect(await ui.find({ type: 'Text', text: /12월 30일에 물었습니다/ })).toBeDefined()
+      expect(await ui.find({ type: 'Button', key: 'send' })).toBeUndefined() // 고르기 전에는 보낼 것이 없다
+    })
+
+    test('넓으면 단계 길을 옆에, 좁으면 아래에 둔다', async ($, on) => {
+      mockEngine(on, ASK)
+      await $.command.run(RUN)
+      const wide: any = await $.ui.mount(pane(surface, 120))
+      expect(await seen(wide)).toContain('"58%"')
+      await wide.unmount()
+      expect(await seen(await $.ui.mount(pane(surface, 60)))).not.toContain('"58%"')
+    })
+
+    test('답 고르기: 하나만 골라도 되고 남는 개수를 말한다. 다시 누르면 풀린다', async ($, on) => {
+      mockEngine(on, ASK)
+      const sent = catchPrompts(on)
+      await $.command.run(RUN)
+      const ui: any = await $.ui.mount(pane(surface, 80))
+      await ui.press({ key: 'p:0:1' })
+      expect(await seen(ui)).toContain('고른 답 1개 보내기')
+      expect(await seen(ui)).toContain('1개는 답하지 않은 채로 남습니다.')
+      await ui.press({ key: 'p:0:1' })
+      expect(await ui.find({ type: 'Button', key: 'send' })).toBeUndefined()
+      await ui.press({ key: 'p:0:1' })
+      await ui.press({ key: 'send' })
+      expect(sent.length).toBe(1) // 주의가 없는 답은 바로 간다
+      expect(sent[0].text).toContain('질문: Q1 지도를 유료와')
+      expect(sent[0].text).toContain('답: 무료')
+      expect(sent[0].text).not.toContain('Q2')
+    })
+
+    test('주의가 있는 답은 보내기 전에 모든 답을 보여 주며 한 번 더 확인한다', async ($, on) => {
+      mockEngine(on, ASK)
+      const sent = catchPrompts(on)
+      await $.command.run(RUN)
+      const ui: any = await $.ui.mount(pane(surface, 80))
+      await ui.press({ key: 'p:0:0' })
+      await ui.press({ key: 'p:1:0' })
+      await ui.press({ key: 'send' })
+      expect(sent.length).toBe(0)
+      const t = await seen(ui)
+      expect(t).toContain('보내기 전에 한 번만 더 봐 주세요')
+      expect(t.slice(t.indexOf('보내기 전에'))).toContain('했어요')
+      await ui.press({ key: 'back' })
+      expect(await ui.find({ type: 'Button', key: 'go' })).toBeUndefined()
+      await ui.press({ key: 'send' })
+      await ui.press({ key: 'go' })
+      expect(sent.length).toBe(1)
+      expect(sent[0].text).toContain('답: 유료 (한 달 9달러, 하루 10만 번까지)\n질문: Q2')
+    })
+  })
+
+  describe(`${surface} 작업판`, () => {
+    const board = async ($: any, on: any, files: Record<string, string>, cols = 90) => {
+      mockEngine(on, files)
+      await $.command.run(RUN)
+      const ui: any = await $.ui.mount(pane(surface, cols))
+      await ui.press({ key: 'work' })
+      return ui
+    }
+    test('넓은 폭: 대기 · 진행 · 완료 3열', async ($, on) => {
+      const ui = await board($, on, NEW)
+      expect(await ui.find({ type: 'Text', text: /^대기 \(2\)$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^진행 \(2\)$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^완료 \(2\)$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /▶ \[M2\] OAuth 콜백을 연결한다/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /⏸ \[M2\] 운영자 승인 계정을 기다린다/ })).toBeDefined()
+    })
+    test('좁은 폭: 진행 → 대기 → 완료 세로 순서', async ($, on) => {
+      const t = await seen(await board($, on, NEW, 50))
+      const i = (s: string) => t.indexOf(s)
+      expect(i('"진행"')).toBeGreaterThan(-1)
+      expect(i('"진행"')).toBeLessThan(i('"대기"'))
+      expect(i('"대기"')).toBeLessThan(i('"완료 ("'))
+    })
+    test('완료는 접혀 있다가 펼치기 버튼으로 카드 표시', async ($, on) => {
+      const ui = await board($, on, NEW)
+      expect(await ui.find({ type: 'Text', text: /✓ M1 2건/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /DB 스키마를 만든다/ })).toBeUndefined()
+      await ui.press({ key: 'done' })
+      expect(await ui.find({ type: 'Text', text: /✓ \[M1\] DB 스키마를 만든다/ })).toBeDefined()
+    })
+    test('마일스톤별 보기: 체크리스트', async ($, on) => {
+      const ui = await board($, on, NEW)
+      await ui.press({ key: 'view' })
+      expect(await ui.find({ type: 'Text', text: /⏸ M2 인증 \(0\/3\)/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /\[>\] M2-T1: OAuth/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /\[!\] M2-T2/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /M1-T1/ })).toBeUndefined() // 완료 마일스톤은 접힘
+    })
+    test('기존 형식 골: 추정 표시 안내', async ($, on) => {
+      const ui = await board($, on, LEGACY)
+      expect(await ui.find({ type: 'Text', text: /⏸ \[M2\] 3초 측정/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /추정했습니다/ })).toBeDefined()
+    })
+    test('답할 부탁이 있으면 맨 위 줄에서 한눈에 화면으로 간다', async ($, on) => {
+      const ui = await board($, on, ASK)
+      expect(await seen(ui)).toContain('답을 기다리는 부탁이 있습니다')
+      await ui.press({ key: 'glance2' })
+      expect(await seen(ui)).toContain('어디까지 왔나')
+    })
+  })
+
+  test(`${surface} 입력창 위 줄: 한 줄 요약과 첫 부탁`, async ($, on) => {
+    mockEngine(on, ASK)
+    base(on)
+    await $.command.run(RUN)
+    const ui: any = await $.ui.mount({ ...BAND, surface })
+    expect(await ui.find({ type: 'Text', text: /^골 2단계 중 1단계 끝 · 내 차례 2$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^내 차례: 지도를 유료와 .* 외 1건$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /engine-base/ })).toBeDefined()
+  })
+}
+
+test('기록만 있는 골: 내 차례로 세지 않고, 확인해 달라는 글을 보낸다', async ($, on) => {
+  mockEngine(on, { ...NEW, '/w/goal/PROGRESS.md': BLOCKED_PROGRESS })
+  const sent = catchPrompts(on)
+  await $.command.run(RUN)
+  const ui: any = await $.ui.mount(pane('terminal', 80))
+  const t = await seen(ui)
+  expect(t).toContain('확인이 필요한 기록')
+  expect(t).not.toContain('내 차례')
+  expect(t).toContain('예전 사유')
+  await ui.press({ key: 'still' })
+  expect(sent[0].text).toContain('기록: 예전 사유\n기록: 운영 계정 키가 없어')
+})
+
+test('답할 것이 없으면 지금 단계를, 끝나면 봐 주면 좋은 것을 보인다', async ($, on) => {
+  const files: Record<string, string> = { ...NEW, '/w/goal/PLAN.md': PLAN_NEW.replace('- [!]', '- [ ]') }
+  mockEngine(on, files)
+  const sent = catchPrompts(on)
+  await $.command.run(RUN)
+  const ui: any = await $.ui.mount(pane('terminal', 80))
+  expect(await seen(ui)).toContain('지금 답하실 부탁은 없습니다.')
+  expect(await seen(ui)).toContain('지금 단계')
+  expect(await seen(ui)).toContain('지금: OAuth 콜백을 연결한다')
+  files['/w/goal/PLAN.md'] = DONE_PLAN
+  files['/w/goal/VALIDATION.md'] = '## 사람 확인 항목\n- [!] H1: 화면을 견본과 비교한다\n'
+  await $.command.run(RUN)
+  expect(await seen(ui)).toContain('직접 봐 주시면 좋은 것이 한 가지 있습니다.')
+  await ui.press({ key: 'look:0' })
+  expect(sent[0].text).toContain('확인할 것: H1 화면을 견본과 비교한다')
+})
+
+describe('보낸 뒤 잠금', () => {
+  const open = async ($: any, on: any, files: Record<string, string> = { ...ASK }) => {
+    mockEngine(on, files)
+    const sent = catchPrompts(on)
+    on('turn.start', ($: any, e: any) => ({ turnId: e.turnId }))
+    on('turn.complete', ($: any, e: any) => ({ text: e.answer }))
+    await $.command.run(RUN)
+    const ui: any = await $.ui.mount(pane('terminal', 80))
+    return { ui, sent, files }
+  }
+  test('그 글로 시작한 턴이 끝날 때까지 모두 잠긴다. 하위 에이전트나 다른 글의 턴이 끝나는 것은 세지 않는다', async ($, on) => {
+    const { ui, sent } = await open($, on)
+    await ui.press({ key: 'p:0:1' })
+    await ui.press({ key: 'send' })
+    expect(await seen(ui)).toContain('보내신 답을 확인하는 중입니다.')
+    expect(await seen(ui)).toContain('보낸 답 1 · 확인하는 중')
+    expect(await seen(ui)).toContain('● ') // 무엇을 골라 보냈는지 남는다
+    const band = await seen(await $.ui.mount({ ...BAND, surface: 'terminal' } as any))
+    expect(band).toContain('보낸 답 1 확인하는 중 · 남은 부탁 1') // 답하지 않은 부탁만 센다
+    expect(band).not.toContain('내 차례')
+    for (const key of ['p:1:0', 'send', 'explain:1', 'still:1']) expect(await ui.find({ type: 'Button', key })).toBeUndefined()
+    await (await turn($, 'other', '사람이 먼저 친 다른 말'))()
+    await (await turn($, 'sub', sent[0].text, 'agent-1'))()
+    expect(await seen(ui)).toContain('확인하는 중')
+    const end = await turn($, 't1', sent[0].text)
+    expect(await seen(ui)).toContain('확인하는 중')
+    await end()
+    expect(await ui.find({ type: 'Button', key: 'p:1:0' })).toBeDefined()
+    expect(await seen(ui)).toContain('내 차례 2') // 기록이 그대로면 부탁도 그대로 남는다
+  })
+  test('보낸 부탁이 기록에서 풀리면 턴이 이어져도 남은 부탁에 답할 수 있다', async ($, on) => {
+    const { ui, sent, files } = await open($, on)
+    await ui.press({ key: 'p:0:1' })
+    await ui.press({ key: 'send' })
+    await turn($, 't1', sent[0].text)
+    files['/w/goal/PROGRESS.md'] = PROGRESS_ASK.replace('- [!] Q1', '- [x] Q1')
+    await $.command.run(RUN)
+    expect(await seen(ui)).toContain('내 차례 1')
+    expect(await ui.find({ type: 'Button', key: 'p:1:0' })).toBeDefined()
+  })
+  test('고른 답은 사람의 글로 한 번만 보낸다', async ($, on) => {
+    const { ui, sent } = await open($, on)
+    await ui.press({ key: 'p:0:1' })
+    await ui.press({ key: 'send' })
+    expect(sent.length).toBe(1)
+    expect(sent[0].origin.asUser).toBe(true)
+  })
+  test('골이 도는 중에 물은 글은 도는 턴에 끼워 넣는다', async ($, on) => {
+    const { ui, sent } = await open($, on, { ...NEW, '/w/goal/PLAN.md': PLAN_NEW.replace('- [!]', '- [ ]') })
+    const end = await turn($, 'goal-turn', '/goal 진행')
+    await ui.press({ key: 'explain' })
+    expect(sent.length).toBe(1)
+    expect(sent[0].turnId ?? 'goal-turn').toBe('goal-turn')
+    expect(await seen(ui)).toContain('답은 이 대화에 나옵니다')
+    await end()
+    expect(await ui.find({ type: 'Button', key: 'explain' })).toBeDefined()
+  })
+  test('기다리지 않고 풀 수 있고, 거절되면 잠그지 않는다', async ($, on) => {
+    mockEngine(on, ASK)
+    let refuse = false
+    on('prompt.submit', ($: any, e: any) => (refuse ? { drop: '안 됨' } : { text: e.text }))
+    const toasts: string[] = []
+    on('ui.toast', ($: any, e: any) => { toasts.push(JSON.stringify(e)); return { value: undefined } })
+    await $.command.run(RUN)
+    const ui: any = await $.ui.mount(pane('terminal', 80))
+    await ui.press({ key: 'explain:0' })
+    expect(await seen(ui)).toContain('보낸 글: 「쉬운 설명」. 답은 이 대화에 나옵니다.')
+    await ui.press({ key: 'free' })
+    refuse = true
+    await ui.press({ key: 'p:0:1' })
+    await ui.press({ key: 'send' })
+    expect(toasts.join()).toContain('보내지 못했습니다')
+    expect(await ui.find({ type: 'Button', key: 'send' })).toBeDefined() // 고른 답도 그대로 있다
+  })
+})
+
+describe('여러 골과 차례를 기다리는 글', () => {
+  const SHOP = { '/w/shop/PLAN.md': PLAN_ASK.replace('주차 안내 앱', '쇼핑몰'), '/w/shop/PROGRESS.md': PROGRESS_ASK, '/w/shop/goal-command.md': '/goal 쇼핑몰을 끝낸다\n' }
+  const open = async ($: any, on: any, files: Record<string, string>, args = '') => {
+    mockEngine(on, files)
+    on('turn.start', ($: any, e: any) => ({ turnId: e.turnId }))
+    on('turn.complete', ($: any, e: any) => ({ text: e.answer }))
+    await $.command.run({ ...RUN, args })
+    return (await $.ui.mount(pane('terminal', 80))) as any
+  }
+  test('고른 답은 그 골에만 남는다. 다른 골을 열면 아무것도 골라져 있지 않다', async ($, on) => {
+    const sent = catchPrompts(on)
+    const ui = await open($, on, { ...ASK, ...SHOP })
+    await ui.press({ key: 'p:1:0' })
+    await $.command.run({ ...RUN, args: 'shop' })
+    expect(await seen(ui)).toContain('쇼핑몰')
+    expect(await seen(ui)).toContain('○ 했어요')
+    await ui.press({ key: 'p:0:1' })
+    await ui.press({ key: 'send' })
+    expect(sent[0].text).toContain('골 폴더: /w/shop\n질문: Q1')
+    expect(sent[0].text).not.toContain('Q2')
+  })
+  test('질문이 바뀌면 골라 둔 답을 버리고, 위에 새 부탁이 끼어들면 그대로 둔다', async ($, on) => {
+    const files: Record<string, string> = { ...ASK }
+    const ui = await open($, on, files)
+    await ui.press({ key: 'p:0:1' })
+    files['/w/goal/PROGRESS.md'] = PROGRESS_ASK.replace('- [!] Q1', '- [!] Q3 · M2-T3 · 2026-12-31\n  - 부탁: 새 부탁\n  - 답: 네 | 아니요\n  - 주의: 없음\n- [!] Q1')
+    await $.command.run(RUN)
+    expect(await seen(ui)).toContain('고른 답 1개 보내기')
+    files['/w/goal/PROGRESS.md'] = PROGRESS_ASK.replace('지도를 유료와 무료 중 어느 쪽으로 쓸지 골라 주세요.', '지도를 매달 9달러짜리로 바꿀까요?')
+    await $.command.run(RUN)
+    expect(await seen(ui)).not.toContain('고른 답 1개')
+  })
+  test('잠금은 답을 보낸 골의 것이다. 다른 골에 "답을 보냈다"고 하지 않고, 그 골을 열어도 풀리지 않는다', async ($, on) => {
+    const sent = catchPrompts(on)
+    const ui = await open($, on, { ...ASK, ...SHOP, '/w/shop/PROGRESS.md': PROGRESS_ASK.replace('- [!] Q1', '- [x] Q1') })
+    await ui.press({ key: 'p:0:1' })
+    await ui.press({ key: 'send' })
+    const end = await turn($, 't1', sent[0].text)
+    await $.command.run({ ...RUN, args: 'shop' })
+    const t = await seen(ui)
+    expect(t).toContain('내 차례 1')
+    expect(t).not.toContain('확인하는 중')
+    expect(t).toContain('보낸 글: 「무료」 (다른 골)')
+    await $.command.run({ ...RUN, args: 'goal' })
+    expect(await seen(ui)).toContain('보낸 답 1 · 확인하는 중 / 남은 부탁 1')
+    await end()
+    expect(await seen(ui)).toContain('내 차례 2')
+  })
+  test('하던 일을 기다리는 답: 곧 전달된다고 말하고, 다시 골라 보내도 같은 답이 두 번 가지 않는다', async ($, on) => {
+    const texts: string[] = []
+    const go: (() => void)[] = []
+    on('prompt.submit', async ($: any, e: any) => { texts.push(e.text); await new Promise<void>(ok => go.push(ok)); return { text: e.text } })
+    const ui = await open($, on, ASK)
+    const busy = await turn($, 'busy', '다른 일')
+    await ui.press({ key: 'p:0:1' })
+    const until = async (n: number) => { for (let i = 0; i < 200 && texts.length < n; i++) await seen(ui) }
+    const one = ui.press({ key: 'send' })
+    await until(1)
+    expect(await seen(ui)).toContain('보낸 답은 AI가 하던 일을 마치면 전달됩니다.')
+    expect(await seen(ui)).toContain('먼저 보낸 답도 그대로 전달됩니다')
+    await ui.press({ key: 'free' })
+    await ui.press({ key: 'p:1:0' })
+    const two = ui.press({ key: 'send' })
+    await until(2)
+    expect(texts[1]).toContain('질문: Q2')
+    expect(texts[1]).not.toContain('Q1')
+    await busy()
+    const first = await turn($, 't1', texts[0]!)
+    go[0]!()
+    await first() // 먼저 보낸 답의 턴이 끝나도 나중에 보낸 답의 잠금은 그대로다
+    expect(await seen(ui)).toContain('확인하는 중')
+    const second = await turn($, 't2', texts[1]!)
+    go[1]!()
+    await Promise.all([one, two])
+    await second()
+    expect(await seen(ui)).toContain('내 차례 2')
+  })
+  test('미룬 답도 받은 쪽이 까닭을 적으면 턴이 이어져도 남은 부탁에 답할 수 있다', async ($, on) => {
+    const sent = catchPrompts(on)
+    const files: Record<string, string> = { ...ASK }
+    const ui = await open($, on, files)
+    await ui.press({ key: 'p:1:1' })
+    await ui.press({ key: 'send' })
+    await turn($, 't1', sent[0].text)
+    files['/w/goal/PROGRESS.md'] = ''
+    await $.command.run(RUN)
+    files['/w/goal/PROGRESS.md'] = PROGRESS_ASK
+    await $.command.run(RUN)
+    expect(await seen(ui)).toContain('확인하는 중') // 기록을 다시 쓰느라 잠시 빈 것은 풀린 것이 아니다
+    files['/w/goal/PROGRESS.md'] = PROGRESS_ASK.replace('본인만 넣을 수 있습니다.', '본인만 넣을 수 있습니다. 2026-12-31에 미뤘습니다.')
+    await $.command.run(RUN)
+    expect(await seen(ui)).toContain('내 차례 2')
+  })
+  test('답을 보낸 뒤 골이 다시 시작돼도 보던 골에 머문다. 다른 골의 /goal이면 옮겨 간다', async ($, on) => {
+    on('command.run', { command: 'goal' }, () => ({ text: 'goal-core' }))
+    const ui = await open($, on, { ...NEW, ...SHOP }, 'shop')
+    await $.command.run({ ...RUN, command: 'goal', args: '쇼핑몰을 끝낸다' })
+    expect(await seen(ui)).toContain('쇼핑몰')
+    await $.command.run({ ...RUN, command: 'goal', args: '다른 골을 끝낸다' })
+    expect(await seen(ui)).not.toContain('쇼핑몰')
+  })
+  test('경로 끝에 /가 붙어도 같은 보드다: 위 폴더의 루프 질문이 빠지지 않는다', async ($, on) => {
+    mockEngine(on, { ...NEW, '/w/LOOP.md': LOOP_GATE.replace('validation: VALIDATION.md', 'validation: goal/VALIDATION.md') })
+    for (const args of ['goal', 'goal/', './goal/', '/w/goal//']) expect(JSON.stringify(await $.command.run({ ...RUN, args }))).toContain('루프가 답을 기다림')
+  })
+  test('답을 모두 보냈으면 탭도 작업판도 입력창 위 줄도 내 차례라고 하지 않는다', async ($, on) => {
+    catchPrompts(on)
+    base(on)
+    const ui = await open($, on, ASK)
+    await ui.press({ key: 'p:0:1' })
+    await ui.press({ key: 'p:1:0' })
+    await ui.press({ key: 'send' })
+    expect(await seen(ui)).toContain('답을 확인하는 중')
+    await ui.press({ key: 'work' })
+    const all = (await seen(ui)) + (await seen(await $.ui.mount({ ...BAND, surface: 'terminal' } as any)))
+    expect(all).not.toContain('내 차례')
+    expect(all).not.toContain('한눈에 2')
+    expect(all).toContain('보낸 답 2 확인하는 중')
+  })
+  test('기록에 색 코드가 섞여도 화면이 비지 않는다', async ($, on) => {
+    const ui = await open($, on, { ...ASK, '/w/goal/PROGRESS.md': `${PROGRESS_ASK}\n## 마지막 검증 결과\n\n\u001b[32m✓\u001b[39m 12 tests passed\u0007\n` })
+    await ui.press({ key: 'work' })
+    expect(await seen(ui)).toContain('최근 검증: ')
+    expect(await seen(ui)).toContain('✓ 12 tests passed')
+  })
+})
+
+test('작업판 카드: 누르면 행동 줄이 펼쳐지고, 버튼으로 이 세션에 보내고, 답이 끝날 때까지 잠근다', async ($, on) => {
+  mockEngine(on, ASK)
+  const sent = catchPrompts(on)
+  await $.command.run(RUN)
+  const ui: any = await $.ui.mount(pane('terminal', 90))
+  await ui.press({ key: 'work' })
+  await ui.press({ key: 't:2:M2-T1' })
+  const t = await seen(ui)
+  expect(t).not.toContain('승인하고 진행')
+  expect(t).toContain('이 작업은 내 답을 기다립니다')
+  await ui.press({ key: 'a:2:M2-T1:0' })
+  expect(sent.length).toBe(1)
+  expect(sent[0].text).toContain('[playmaker · M2-T1]')
+  expect(sent[0].text).toContain('골 폴더: /w/goal')
+  await ui.press({ key: 't:2:M2-T3' })
+  expect(await ui.find({ type: 'Button', key: 'a:2:M2-T3:0' })).toBeUndefined()
+  expect(await seen(ui)).toContain('답이 끝나면 보낼 수 있습니다')
+})
+
+test('작업판 직접 쓰기: 입력칸 Enter로 보내고, 못 보내면 쓴 글을 지우지 않는다', async ($, on) => {
   mockEngine(on, NEW)
-  const submitted: string[] = []
+  const sent = catchPrompts(on)
+  await $.command.run(RUN)
+  const ui: any = await $.ui.mount(pane('terminal', 90))
+  await ui.press({ key: 'work' })
+  await ui.press({ key: 't:2:M2-T1' })
+  await ui.press({ key: 'w:2:M2-T1' })
+  await ui.input({ key: 'in:2:M2-T1', text: '콜백 URL은 /auth/cb로 해 주세요', kind: 'submit' })
+  expect(sent.length).toBe(1)
+  expect(sent[0].text).toContain('[playmaker · M2-T1]')
+  expect(sent[0].text).toContain('콜백 URL은 /auth/cb로 해 주세요')
+})
+
+test('작업판 직접 쓰기: 거절되면 쓴 글을 지우지 않는다', async ($, on) => {
+  mockEngine(on, NEW)
+  on('prompt.submit', () => ({ drop: '안 됨' }))
+  on('ui.toast', () => ({ value: undefined }))
+  await $.command.run(RUN)
+  const ui: any = await $.ui.mount(pane('terminal', 90))
+  await ui.press({ key: 'work' })
+  await ui.press({ key: 't:2:M2-T1' })
+  await ui.press({ key: 'w:2:M2-T1' })
+  const r: any = await ui.input({ key: 'in:2:M2-T1', text: '쓰던 글', kind: 'submit' })
+  expect(r.value).toBe('쓰던 글')
+  expect(await ui.find({ type: 'Input', key: 'in:2:M2-T1' })).toBeDefined()
+})
+
+test('웹 보드: Paseo 세션을 넘기고, 골마다 다른 키를 쓰되 같은 폴더는 어떻게 적어도 같은 키다', async ($, on) => {
+  mockEngine(on, { ...NEW, '/w/goal2/PLAN.md': PLAN_NEW, '/w/goal2/PROGRESS.md': PROGRESS_NEW })
+  const runs: string[][] = []
+  on('env.get', ($: any, e: any) => ({ value: ({ PASEO_AGENT_ID: 'agent-1', PASEO_CLI: '/bin/paseo', PASEO_AGENT_CWD: '/w' } as Record<string, string>)[e.name] }))
+  on('process.run', ($: any, e: any) => { runs.push([...e.argv]); return { value: { exitCode: 0, stdout: 'URL http://127.0.0.1:4778/ started\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } })
+  on('mcp.call', () => ({ value: { content: [{ type: 'text', text: '{}' }], isError: false } }))
+  for (const args of ['web goal', 'web goal/', 'web ./goal', 'web /w/x/../goal/', 'web goal2']) await $.command.run({ ...RUN, args })
+  expect(runs[0]!.slice(5)).toEqual(['agent-1', '/bin/paseo', '/w', 'explicit'])
+  expect(new Set(runs.slice(0, 4).map(a => `${a[2]} ${a[4]}`)).size).toBe(1)
+  expect(runs[0]![4] === runs[4]![4]).toBe(false)
+})
+
+test('작업판 카드는 작업 번호로 기억한다: 위에 새 작업이 끼어들어도 쓰던 글이 다른 작업으로 가지 않는다', async ($, on) => {
+  const files: Record<string, string> = { ...ASK }
+  mockEngine(on, files)
+  const sent = catchPrompts(on)
   const toasts: string[] = []
-  let asked = 0
-  on('tool.call', ($: any, e: any, next: any) => { if (e.tool === 'AskUserQuestion') asked++; return next(e) })
-  on('prompt.submit', ($: any, e: any) => { submitted.push(e.text); return { text: e.text } })
   on('ui.toast', ($: any, e: any) => { toasts.push(JSON.stringify(e)); return { value: undefined } })
   await $.command.run(RUN)
   const ui: any = await $.ui.mount(pane('terminal', 90))
-  await ui.press({ key: 't:2:1' })
-  expect(await ui.find({ type: 'Button', key: 'a:2:1:0' })).toBeDefined()
-  expect(JSON.stringify(await ui.drawn())).toContain('승인하고 진행')
-  await ui.press({ key: 'a:2:1:0' })
-  expect(asked).toBe(0)
-  expect(submitted.length).toBe(1)
-  expect(submitted[0]).toContain('[playmaker · M2-T2]')
-  expect(submitted[0]).toContain('이 작업은 승인합니다')
-  expect(await ui.find({ type: 'Button', key: 'a:2:1:0' })).toBeUndefined()
-  await ui.press({ key: 't:2:0' })
-  expect(await ui.find({ type: 'Button', key: 'a:2:0:0' })).toBeUndefined()
-  expect(JSON.stringify(await ui.drawn())).toContain('답이 끝나면 보낼 수 있습니다')
-})
-
-test('터미널 직접 쓰기: 입력칸 Enter로 이 세션에 지시', async ($, on) => {
-  mockEngine(on, NEW)
-  const submitted: string[] = []
-  on('prompt.submit', ($: any, e: any) => { submitted.push(e.text); return { text: e.text } })
+  await ui.press({ key: 'work' })
+  await ui.press({ key: 't:2:M2-T3' })
+  await ui.press({ key: 'w:2:M2-T3' })
+  files['/w/goal/PLAN.md'] = PLAN_ASK.replace('- [!] M2-T1', '- [ ] M2-T4: 새로 끼어든 일\n- [!] M2-T1')
   await $.command.run(RUN)
-  const ui: any = await $.ui.mount(pane('terminal', 90))
-  await ui.press({ key: 't:2:0' })
-  await ui.press({ key: 'w:2:0' })
-  expect(await ui.find({ type: 'Input', key: 'in:2:0' })).toBeDefined()
-  await ui.input({ key: 'in:2:0', text: '콜백 URL은 /auth/cb로 해 주세요', kind: 'submit' })
-  expect(submitted.length).toBe(1)
-  expect(submitted[0]).toContain('[playmaker · M2-T1]')
-  expect(submitted[0]).toContain('콜백 URL은 /auth/cb로 해 주세요')
+  await ui.input({ key: 'in:2:M2-T3', text: '이건 빼 주세요', kind: 'submit' })
+  expect(sent.length).toBe(1)
+  expect(sent[0].text).toContain('[playmaker · M2-T3] 전체 확인을 돌린다')
+  await ui.press({ key: 'free' })
+  await ui.press({ key: 't:2:M2-T3' })
+  files['/w/goal/PLAN.md'] = PLAN_ASK.replace('- [ ] M2-T3: 전체 확인을 돌린다\n', '')
+  await ui.press({ key: 'a:2:M2-T3:0' }) // 화면을 다시 그리기 전에 기록에서 사라진 작업
+  expect(sent.length).toBe(1)
+  expect(toasts.join()).toContain('작업이 바뀌어 보내지 않았습니다')
+  expect(await seen(ui)).not.toContain('전체 확인을 돌린다')
 })
 
 test('터미널 패널: 브라우저로 열기는 웹 서버를 켜고 open으로 열며 링크를 보여 준다', async ($, on) => {
@@ -409,7 +607,7 @@ test('터미널 패널: 브라우저로 열기는 웹 서버를 켜고 open으�
   await ui.press({ key: 'web' })
   expect(runs.some(a => a[0] === 'sh' && String(a[1]).endsWith('/web/start.sh'))).toBe(true)
   expect(runs.some(a => a[0] === 'open' && a[1] === 'http://127.0.0.1:4777/')).toBe(true)
-  await ui.redraw()
+  await ui.press({ key: 'work' })
   expect(JSON.stringify(await ui.drawn())).toContain('"type":"Link","props":{"href":"http://127.0.0.1:4777/"')
 })
 
@@ -424,251 +622,117 @@ test('터미널 패널: 닫기는 pane을 닫고 입력창 위 요약 줄도 내
   expect(closed).toEqual(['playmaker'])
   const band: any = await $.ui.mount({ plugin: 'playmaker', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: true, maxRows: 3, bodyColumns: 80 } as any })
   expect(await band.find({ type: 'Text', text: /engine-base/ })).toBeDefined()
-  expect(await band.find({ type: 'Text', text: /골 1\/3/ })).toBeUndefined()
+  expect(await band.find({ type: 'Text', text: /골 3단계/ })).toBeUndefined()
 })
 
-// ── insane-loop 저널(LOOP.md) ───────────────────────────────
-const LOOP = `# insane-loop 저널: 인증 MVP
-
-- status: active
-- dod: VALIDATION 전체 통과 + blocking 가정 0
-- prd: PRD/01_PRD.md / validation: VALIDATION.md
-- reviewer: codex (사다리2단)
-- redrive: none
-- blocking_assumptions_remaining: [2]
-
-## 회차 1 — 2026-10-20
-- 검증: 통과 1/5 / 실패 항목: A2, A3, A4, A5
-- 사다리 단계: 1 / 리뷰어: self
-- 적용 태스크: 스캐폴딩
-- 판정: 계속
-
-## 회차 2 — 2026-10-21
-- 검증: 통과 3/5 / 실패 항목: A4, A5
-- 사다리 단계: 2 / 리뷰어: codex
-- 적용 태스크: OAuth 콜백
-- 판정: 계속
-`
-const LOOP_GATE = LOOP.replace('- status: active', '- status: gate_pending').replace(/- 판정: 계속\n$/, '- 판정: gate_pending: 운영 계정을 실계정으로 쓸까요, 테스트 계정으로 쓸까요?\n')
-const LOOP_DONE = LOOP.replace('- status: active', '- status: done').replace('통과 3/5 / 실패 항목: A4, A5', '통과 5/5').replace(/- 판정: 계속\n$/, '- 판정: done\n')
-const LOOP_BROKEN = `# 메모\n\n아무 형식 없는 글입니다. status 줄도 회차도 없습니다.\n\n- 그냥 목록\n`
-
-describe('LOOP.md 파서', () => {
-  test('마지막 회차의 검증·사다리·리뷰어', () => {
-    expect(parseLoop(LOOP)).toEqual({ status: 'active', round: 2, passed: 3, total: 5, ladder: 2, reviewer: 'codex', gateQuestion: '' })
-    expect(loopLine(parseLoop(LOOP)!)).toBe('루프 회차 2 · 검증 3/5 · 사다리 2단')
-  })
-
-  test('gate_pending: 판정 줄의 질문을 앞에', () => {
-    const l = parseLoop(LOOP_GATE)!
-    expect(l.status).toBe('gate_pending')
-    expect(l.gateQuestion).toBe('운영 계정을 실계정으로 쓸까요, 테스트 계정으로 쓸까요?')
-    expect(loopLine(l)).toBe('⏸ 판단 대기: 운영 계정을 실계정으로 쓸까요, 테스트 계정으로 쓸까요? · 루프 회차 2 · 검증 3/5 · 사다리 2단')
-  })
-
-  test('done: 루프 완료', () => {
-    expect(loopLine(parseLoop(LOOP_DONE)!)).toBe('루프 완료 · 회차 2 · 검증 5/5 · 사다리 2단')
-  })
-
-  test('흔들린 형식: 굵게·영어 키·### 회차·코드 펜스 안은 무시', () => {
-    const t = '# loop\n\n- **status**: `gate_pending`\n\n```\n## 회차 9\n```\n\n### Round 4 — 2026-10-21\n- **Validation**: 2/7\n- Ladder: stage 3\n- Verdict: gate_pending — 배포를 미룰까요?\n'
-    expect(parseLoop(t)).toEqual({ status: 'gate_pending', round: 4, passed: 2, total: 7, ladder: 3, reviewer: '', gateQuestion: '배포를 미룰까요?' })
-  })
-
-  test('깨진 형식·빈 파일은 null (보드는 루프 없이)', () => {
-    expect(parseLoop(LOOP_BROKEN)).toBeNull()
-    expect(parseLoop('')).toBeNull()
-  })
-
-  test('status 줄이 없어도 회차 판정에서 상태를 짐작', () => {
-    expect(parseLoop(LOOP_GATE.replace('- status: gate_pending\n', ''))!.status).toBe('gate_pending')
-  })
-})
 
 const withLoop = (loop: string, at = '/w/goal/LOOP.md') => ({ ...NEW, [at]: loop })
 
 test('LOOP.md 없음: 루프 줄도 루프 행동도 없다', async ($, on) => {
   mockEngine(on, NEW)
-  const text = JSON.stringify(await $.command.run(RUN))
-  expect(text).not.toContain('루프')
+  expect(JSON.stringify(await $.command.run(RUN))).not.toContain('루프')
   const ui: any = await $.ui.mount(pane('terminal', 90))
-  expect(await ui.find({ type: 'Text', text: /루프/ })).toBeUndefined()
-  await ui.press({ key: 't:2:1' })
-  expect(JSON.stringify(await ui.drawn())).not.toContain('gate 답하기')
-  expect(await ui.find({ type: 'Button', key: 'a:2:1:3' })).toBeUndefined()
+  await ui.press({ key: 'work' })
+  await ui.press({ key: 't:2:M2-T1' })
+  expect(await seen(ui)).not.toContain('접근 바꿔서 다시')
+  expect(await seen(ui)).not.toContain('루프')
 })
 
-test('LOOP.md 있음(골 폴더 위 1단계): 텍스트 요약·pane·band에 회차 줄', async ($, on) => {
-  mockEngine(on, withLoop(LOOP, '/w/LOOP.md'))
-  on('ui.render', { component: 'AbovePrompt' }, ($: any, e: any) => { const { Text } = $.ui.resolve(e); return <Text>engine-base</Text> })
-  const text = JSON.stringify(await $.command.run(RUN))
-  expect(text).toContain('루프 회차 2 · 검증 3/5 · 사다리 2단')
-  expect(text).toContain('골 1/3 · 진행 M2')
+test('LOOP.md 있음(골 폴더 위 1단계): 요약·작업판·입력창 위 줄에 회차, 카드에 루프 행동', async ($, on) => {
+  mockEngine(on, withLoop(LOOP.replace('validation: VALIDATION.md', 'validation: goal/VALIDATION.md'), '/w/LOOP.md'))
+  base(on)
+  expect(JSON.stringify(await $.command.run(RUN))).toContain('루프 회차 2 · 검증 3/5 · 사다리 2단')
   const ui: any = await $.ui.mount(pane('terminal', 90))
-  expect(await ui.find({ type: 'Text', text: /^루프 회차 2 · 검증 3\/5 · 사다리 2단$/ })).toBeDefined()
-  const band: any = await $.ui.mount({ plugin: 'playmaker', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: true, maxRows: 3, bodyColumns: 80 } as any })
-  expect(await band.find({ type: 'Text', text: /골 1\/3/ })).toBeDefined()
-  expect(await band.find({ type: 'Text', text: /루프 회차 2/ })).toBeDefined()
-})
-
-test('LOOP.md gate_pending: 판단 대기 질문을 눈에 띄게, gate 답하기 행동으로 지시', async ($, on) => {
-  mockEngine(on, withLoop(LOOP_GATE))
-  const submitted: string[] = []
-  on('prompt.submit', ($: any, e: any) => { submitted.push(e.text); return { text: e.text } })
-  const text = JSON.stringify(await $.command.run(RUN))
-  expect(text).toContain('**⏸ 판단 대기: 운영 계정을 실계정으로 쓸까요, 테스트 계정으로 쓸까요?**')
-  const ui: any = await $.ui.mount(pane('terminal', 90))
-  const gate: any = await ui.find({ type: 'Text', text: /^⏸ 판단 대기: 운영 계정/ })
-  expect(gate).toBeDefined()
-  expect(gate.props.bold).toBe(true)
-  await ui.press({ key: 't:2:1' })
-  expect(JSON.stringify(await ui.drawn())).toContain('승인하고 진행') // 기존 행동은 그대로
-  expect(await ui.find({ type: 'Button', key: 'a:2:1:3' })).toBeDefined()
-  await ui.press({ key: 'a:2:1:3' })
-  expect(submitted.length).toBe(1)
-  expect(submitted[0]).toContain('[playmaker · M2-T2]')
-  expect(submitted[0]).toContain('/insane-loop로 재진입해 이어가 주세요')
-})
-
-test('LOOP.md 있음: 진행 카드는 접근 바꿔서 다시, 완료 카드는 DoD 다시 판정', async ($, on) => {
-  mockEngine(on, withLoop(LOOP))
-  await $.command.run(RUN)
-  const ui: any = await $.ui.mount(pane('terminal', 90))
-  await ui.press({ key: 't:2:0' })
-  expect(JSON.stringify(await ui.drawn())).toContain('접근 바꿔서 다시')
+  await ui.press({ key: 'work' })
+  expect(await seen(ui)).toContain('루프 회차 2')
+  await ui.press({ key: 't:2:M2-T1' })
+  expect(await seen(ui)).toContain('접근 바꿔서 다시')
   await ui.press({ key: 'done' })
-  await ui.press({ key: 't:1:0' })
-  expect(JSON.stringify(await ui.drawn())).toContain('DoD 다시 판정')
+  await ui.press({ key: 't:1:M1-T1' })
+  expect(await seen(ui)).toContain('DoD 다시 판정')
+  const band: any = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await band.find({ type: 'Text', text: /골 3단계 중 1단계 끝 .* 루프 회차 2/ })).toBeDefined()
 })
 
-test('LOOP.md done: 루프 완료', async ($, on) => {
-  mockEngine(on, withLoop(LOOP_DONE))
-  expect(JSON.stringify(await $.command.run(RUN))).toContain('루프 완료 · 회차 2 · 검증 5/5')
-})
-
-test('LOOP.md 깨진 형식: 루프 표시만 빠지고 보드는 그대로', async ($, on) => {
-  mockEngine(on, withLoop(LOOP_BROKEN))
+test('위 폴더의 LOOP.md가 다른 골의 것이면 붙이지 않는다', async ($, on) => {
+  mockEngine(on, withLoop(LOOP_GATE.replace('validation: VALIDATION.md', 'validation: other/VALIDATION.md'), '/w/LOOP.md'))
   const text = JSON.stringify(await $.command.run(RUN))
-  expect(text).toContain('골 1/3 · 진행 M2')
   expect(text).not.toContain('루프')
-  const ui: any = await $.ui.mount(pane('terminal', 90))
-  expect(await ui.find({ type: 'Text', text: /^대기 \(2\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /루프/ })).toBeUndefined()
+  expect(text).not.toContain('운영 계정을 실계정으로')
 })
 
-// ── goaljaby 0.9: BLOCKED 종료 · acceptance.json · 자동 열림 끄기 ──
-const BLOCKED_PROGRESS = `# PROGRESS
-## 재개 순서
-1. 이 파일을 읽는다.
-## 현재 골
-인증까지 붙인 MVP를 배포한다.
-## 현재 마일스톤
-M2 인증
-## 리스크 / 블로커
-
-BLOCKED: 예전 사유
-- 시도 1: a → 실패
-
-BLOCKED: 운영 계정 키가 없어 OAuth 콜백 검증을 통과시킬 수 없다
-- 실패한 명령 또는 기준: npm run e2e
-- 다음 안전한 선택지: 테스트 계정 사용 / 사람이 키 제공
-`
-const withBlocked = { ...NEW, '/w/goal/PROGRESS.md': BLOCKED_PROGRESS }
-const AC_JSON = JSON.stringify([
-  { id: 'AC-01', criterion: 'a', check_command: 'npm test', passes: true, evidence: 'ok' },
-  { id: 'AC-02', criterion: 'b', check_command: 'npm run e2e', passes: false, evidence: '' },
-  { id: 'AC-03', criterion: 'c', check_command: 'npm run build', passes: true, evidence: 'ok' },
-])
-
-describe('BLOCKED 파서 (goaljaby 0.9)', () => {
-  test('가장 마지막 BLOCKED 줄이 이긴다', () => {
-    expect(parseBlocked(BLOCKED_PROGRESS)).toBe('운영 계정 키가 없어 OAuth 콜백 검증을 통과시킬 수 없다')
-  })
-  test('없으면 null, 코드 펜스·문장 중간의 BLOCKED는 무시', () => {
-    expect(parseBlocked(PROGRESS_NEW)).toBeNull()
-    expect(parseBlocked('```\nBLOCKED: 예시\n```\n재개 순서: `BLOCKED:` 줄이 풀렸는지 본다\n')).toBeNull()
-  })
-  test('굵게·목록 기호 허용, 사유가 비면 빈 문자열', () => {
-    expect(parseBlocked('- **BLOCKED:** 권한 없음')).toBe('권한 없음')
-    expect(parseBlocked('BLOCKED:')).toBe('')
-  })
-  test('긴 사유는 90자에서 자르고 ⏸ 판단 대기로 표시', () => {
-    const b = parseBoard('/w/goal', PLAN_NEW, `# P\nBLOCKED: ${'가'.repeat(200)}\n`, 1)
-    const g = blockedGate(b)
-    expect(g.startsWith('⏸ 판단 대기: BLOCKED — 가가')).toBe(true)
-    expect(g.endsWith('…')).toBe(true)
-    expect(g.length).toBeLessThan(120)
-  })
-  test('끝난 골에는 붙지 않는다', () => {
-    expect(parseBoard('/w/goal', DONE_PLAN, 'BLOCKED: 옛 기록\n', 1).blocked).toBeUndefined()
-  })
-  test('옛 형식(## 완료 섹션) PROGRESS는 그대로', () => {
-    expect(parseBoard('/w/goal', PLAN_NEW, PROGRESS_NEW, 1).blocked).toBeUndefined()
-  })
-})
-
-describe('acceptance.json 파서', () => {
-  test('passes: true 개수만 센다', () => expect(parseAcceptance(AC_JSON)).toEqual({ passed: 2, total: 3 }))
-  test('깨진 JSON·배열 아님·빈 배열은 null', () => {
-    expect(parseAcceptance('{not json')).toBeNull()
-    expect(parseAcceptance('{"a":1}')).toBeNull()
-    expect(parseAcceptance('[]')).toBeNull()
-  })
-})
-
-test('BLOCKED: 텍스트 요약·pane·band에 ⏸ 판단 대기, 막힘 답하기로 지시', async ($, on) => {
-  mockEngine(on, withBlocked)
-  on('ui.render', { component: 'AbovePrompt' }, ($: any, e: any) => { const { Text } = $.ui.resolve(e); return <Text>engine-base</Text> })
-  const submitted: string[] = []
-  on('prompt.submit', ($: any, e: any) => { submitted.push(e.text); return { text: e.text } })
+test('LOOP.md 질문만 있는 옛 루프: 확인이 필요한 기록으로 보인다', async ($, on) => {
+  mockEngine(on, withLoop(LOOP_GATE))
   const text = JSON.stringify(await $.command.run(RUN))
-  expect(text).toContain('**⏸ 판단 대기: BLOCKED — 운영 계정 키가 없어')
-  const ui: any = await $.ui.mount(pane('terminal', 90))
-  const g: any = await ui.find({ type: 'Text', text: /^⏸ 판단 대기: BLOCKED — 운영 계정/ })
-  expect(g).toBeDefined()
-  expect(g.props.bold).toBe(true)
-  const band: any = await $.ui.mount({ plugin: 'playmaker', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: true, maxRows: 3, bodyColumns: 80 } as any })
-  expect(await band.find({ type: 'Text', text: /⏸ 판단 대기: BLOCKED/ })).toBeDefined()
-  await ui.press({ key: 't:2:1' })
-  expect(JSON.stringify(await ui.drawn())).toContain('승인하고 진행') // 기존 행동은 그대로
-  expect(await ui.find({ type: 'Button', key: 'a:2:1:3' })).toBeDefined()
-  await ui.press({ key: 'a:2:1:3' })
-  expect(submitted.length).toBe(1)
-  expect(submitted[0]).toContain('[playmaker · M2-T2]')
-  expect(submitted[0]).toContain('최신 BLOCKED 줄')
+  expect(text).toContain('**확인이 필요한 기록 1**')
+  expect(text).toContain('운영 계정을 실계정으로 쓸까요')
+  expect(text).not.toContain('내 차례')
 })
 
-test('BLOCKED 없음: 막힘 표시도 행동도 없다', async ($, on) => {
-  mockEngine(on, NEW)
-  expect(JSON.stringify(await $.command.run(RUN))).not.toContain('BLOCKED')
-  const ui: any = await $.ui.mount(pane('terminal', 90))
-  await ui.press({ key: 't:2:1' })
-  expect(await ui.find({ type: 'Button', key: 'a:2:1:3' })).toBeUndefined()
+test('LOOP.md done·깨진 형식: 루프 완료 / 보드는 그대로', async ($, on) => {
+  const files: Record<string, string> = withLoop(LOOP_DONE)
+  mockEngine(on, files)
+  expect(JSON.stringify(await $.command.run(RUN))).toContain('루프 완료 · 회차 2 · 검증 5/5')
+  files['/w/goal/LOOP.md'] = LOOP_BROKEN
+  const text = JSON.stringify(await $.command.run(RUN))
+  expect(text).toContain('3단계 중 1단계가 끝났습니다')
+  expect(text).not.toContain('루프')
 })
 
-test('acceptance.json 있음: 완료 기준 2/3 통과', async ($, on) => {
-  mockEngine(on, { ...NEW, '/w/goal/acceptance.json': AC_JSON })
-  expect(JSON.stringify(await $.command.run(RUN))).toContain('완료 기준 2/3 통과')
-  const ui: any = await $.ui.mount(pane('terminal', 90))
-  expect(await ui.find({ type: 'Text', text: /^완료 기준 2\/3 통과$/ })).toBeDefined()
-})
-
-test('acceptance.json 없음: 표시 없음', async ($, on) => {
-  mockEngine(on, NEW)
+test('acceptance.json: 통과 수, 없으면 표시 없음, 깨졌으면 경고 한 줄', async ($, on) => {
+  const files: Record<string, string> = { ...NEW }
+  mockEngine(on, files)
   expect(JSON.stringify(await $.command.run(RUN))).not.toContain('완료 기준')
+  files['/w/goal/acceptance.json'] = AC_JSON
+  expect(JSON.stringify(await $.command.run(RUN))).toContain('완료 기준 2/3 통과')
+  files['/w/goal/acceptance.json'] = '[{"id": '
+  expect(JSON.stringify(await $.command.run(RUN))).toContain('완료 기준을 몇 개 통과했는지 읽지 못했습니다')
   const ui: any = await $.ui.mount(pane('terminal', 90))
-  expect(await ui.find({ type: 'Text', text: /완료 기준/ })).toBeUndefined()
+  expect(await seen(ui)).not.toContain('완료 기준을 몇 개') // 답할 것이 아니라서 작업판에만 띄운다
+  await ui.press({ key: 'work' })
+  expect(await seen(ui)).toContain('완료 기준을 몇 개 통과했는지 읽지 못했습니다')
 })
 
-test('acceptance.json 깨진 JSON: 크래시 없이 경고 한 줄, 보드는 그대로', async ($, on) => {
-  mockEngine(on, { ...NEW, '/w/goal/acceptance.json': '[{"id": ' })
-  const text = JSON.stringify(await $.command.run(RUN))
-  expect(text).toContain('골 1/3 · 진행 M2')
-  expect(text).not.toContain('완료 기준 ')
-  expect(text).toContain('acceptance.json을 읽지 못했습니다')
-  const ui: any = await $.ui.mount(pane('terminal', 90))
-  expect(await ui.find({ type: 'Text', text: /^대기 \(2\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /acceptance\.json을 읽지 못했습니다/ })).toBeDefined()
+test('골 기록이 바뀌면 3초 안에 다시 읽는다: PROGRESS.md도 VALIDATION.md도', async ($, on) => {
+  const files: Record<string, string> = { ...ASK }
+  const times: Record<string, number> = {}
+  mockEngine(on, files, path => times[path] ?? 100, false)
+  const clock = mock.clock(on, { now: 1 })
+  on('session.start', ($: any, e: any) => e)
+  await $.session.start(START)
+  const ui: any = await $.ui.mount(pane('terminal', 80))
+  expect(await seen(ui)).toContain('내 차례 2')
+  files['/w/goal/PROGRESS.md'] = PROGRESS_ASK.replace('- [!] Q1', '- [x] Q1')
+  times['/w/goal/PROGRESS.md'] = 200
+  await clock.advance(3100)
+  expect(await seen(ui)).toContain('내 차례 1')
+  files['/w/goal/PLAN.md'] = DONE_PLAN
+  files['/w/goal/PROGRESS.md'] = ''
+  files['/w/goal/VALIDATION.md'] = '## 사람 확인 항목\n- [!] H1: 화면을 본다\n'
+  await clock.advance(3100)
+  expect(await seen(ui)).toContain('직접 봐 주시면 좋은 것이 한 가지 있습니다')
+  files['/w/goal/VALIDATION.md'] = '## 사람 확인 항목\n- [x] H1: 화면을 본다\n'
+  times['/w/goal/VALIDATION.md'] = 300
+  await clock.advance(3100)
+  expect(await seen(ui)).toContain('더 하실 일은 없습니다')
+})
+
+test('기록이 한동안 그대로이고 이 세션도 쉬고 있으면 이어서 하려면 무엇을 적으면 되는지 알린다', async ($, on) => {
+  const files: Record<string, string> = { ...NEW, '/w/goal/PLAN.md': PLAN_NEW.replace('- [!]', '- [ ]') }
+  mockEngine(on, files, 1, false)
+  const clock = mock.clock(on, { now: 1 })
+  on('session.start', ($: any, e: any) => e)
+  on('turn.start', ($: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', ($: any, e: any) => ({ text: e.answer }))
+  await $.session.start(START)
+  const ui: any = await $.ui.mount(pane('terminal', 80))
+  expect(await seen(ui)).not.toContain('이어서 해 줘')
+  await clock.advance(11 * 60_000)
+  expect(await seen(ui)).toContain('이어서 해 줘')
+  const end = await turn($, 'work', '이어서 해 줘')
+  expect(await seen(ui)).not.toContain('이어서 해 줘')
+  await end()
+  expect(await seen(ui)).toContain('이어서 해 줘')
 })
 
 test('세션 시작: PLAYMAKER_AUTO_OPEN=0이면 열지 않고 band도 내려 둔다, /playmaker는 그대로 연다', async ($, on) => {
@@ -681,7 +745,7 @@ test('세션 시작: PLAYMAKER_AUTO_OPEN=0이면 열지 않고 band도 내려 �
   await $.session.start(START)
   expect(opened.length).toBe(0)
   const band: any = await $.ui.mount({ plugin: 'playmaker', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false, maxRows: 3, bodyColumns: 80 } as any })
-  expect(await band.find({ type: 'Text', text: /골 \d\/3/ })).toBeUndefined()
+  expect(await band.find({ type: 'Text', text: /골 \d단계/ })).toBeUndefined()
   await $.command.run(RUN)
   expect(opened).toEqual(['playmaker'])
 })

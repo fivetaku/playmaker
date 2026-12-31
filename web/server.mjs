@@ -1,401 +1,290 @@
 #!/usr/bin/env node
-// playmaker 웹 보기 — 화면을 그리지 않는 호스트(Paseo 등)용 실시간 보드.
-// 의존성 없음. 127.0.0.1에만 열고, 시작할 때 받은 골 폴더 하나의 PLAN.md·PROGRESS.md(+ insane-loop LOOP.md)만 읽는다(쓰지 않는다).
-// Paseo에서는 골 작업 세션에 연결해 카드에서 그 세션으로 메시지를 보낼 수 있다(`paseo send`).
+// playmaker 웹 보드 — 화면을 그리지 않는 호스트(Paseo 등)용 실시간 화면.
+// 의존성 없음. 127.0.0.1에만 열고, 시작할 때 받은 골 폴더 하나의 기록(PLAN.md·PROGRESS.md·VALIDATION.md·acceptance.json·goal-command.md)과
+// 그 골의 LOOP.md만 읽는다(쓰지 않는다).
 // 사용: node server.mjs --dir <골 폴더> [--port 4777] [--port-file <경로>] [--paseo <paseo CLI> --project <에이전트 cwd> --agent <ID>]
-// Codex: --codex <codex CLI> --thread <Codex 스레드 ID> 를 주면 카드 메시지를 `codex queue --thread <ID> --message <text>`로 보낸다.
+// Codex: --codex <codex CLI> --thread <Codex 스레드 ID> 를 주면 보내는 글을 `codex queue --thread <ID> --message <text>`로 넣는다.
 import { createServer } from 'node:http'
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { ACCEPTANCE_WARN, acceptanceLine, blockedGate, loopGate, loopInfo, parseAcceptance, parseBoard, parseLoop, summaryLine } from '../hooks/parse.ts'
+import { acceptanceLine, actionsFor, askNo, commonCaution, compose, dayText, farLine, handled, loopFor, loopInfo, looks, musts, notes, nudge, readBoard, records, restLine, steps, summaryLine, warnings, whyConfirm, youLine } from '../hooks/parse.ts'
 
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith('--') ? [...acc, [a.slice(2), all[i + 1]]] : acc), []),
 )
 const DIR = resolve(args.dir ?? process.cwd())
-const FIRST = Number(args.port ?? 4777)
 const PASEO = args.paseo || ''
 const CODEX = args.codex || ''
 const THREAD = args.thread || ''
 const CODEX_ON = !!(CODEX && THREAD)
-const CODEX_LINK = CODEX_ON ? { id: THREAD, shortId: THREAD.slice(0, 8), name: `Codex 스레드 ${THREAD.slice(0, 8)}`, status: 'idle' } : null
+const HOST = CODEX_ON ? 'codex' : PASEO ? 'paseo' : 'none'
+const VERSION = JSON.parse(readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8')).version
+const CODEX_LINK = CODEX_ON ? { id: THREAD, name: `Codex ${THREAD.slice(0, 8)}`, status: 'unknown', host: 'codex' } : null
 const PROJECT = args.project ? resolve(args.project) : ''
 const TOKEN = randomBytes(16).toString('hex') // 이 페이지에서 온 요청만 메시지를 보낼 수 있게
+const BOOT = randomBytes(4).toString('hex') // 서버가 새로 떴는지 열린 탭이 알아보는 값
 const IDLE_MS = 6 * 3600 * 1000 // 6시간 아무도 안 보면 스스로 종료
+const MAX_TEXT = 20_000 // 직접 쓴 글의 한도. 넘으면 자르지 않고 알린다
 let lastHit = Date.now()
-let port = FIRST
+let port = Number(args.port ?? 4777)
 let link = args.agent ? { agentId: args.agent, by: 'start' } : null
-const sent = [] // 보낸 메시지 기록 (최근 30건, 메모리에만)
+const fromClaude = new Set(args.agent ? [args.agent] : []) // 이 서버를 켜거나 이어받은 Claude Code 세션
+const sent = [] // 보낸 글 기록 (최근 30건, 메모리에만)
 
-// insane-loop 저널: 골 폴더 → 위로 2단계까지에서 처음 찾은 LOOP.md. 못 읽으면 null(루프 표시만 빠진다)
+const optional = name => (existsSync(join(DIR, name)) ? readFileSync(join(DIR, name), 'utf8') : undefined)
+
+// 이 골의 insane-loop 저널: 골 폴더 → 위로 2단계. 다른 골의 것은 건너뛴다. 못 읽으면 null(루프 표시만 빠진다)
 function loop() {
   try {
     for (const d of new Set([DIR, dirname(DIR), dirname(dirname(DIR))])) {
       const p = join(d, 'LOOP.md')
-      if (existsSync(p)) return parseLoop(readFileSync(p, 'utf8'))
+      const l = existsSync(p) ? loopFor(readFileSync(p, 'utf8'), d, DIR) : null
+      if (l) return l
     }
   } catch { /* 루프 표시 없이 보드만 */ }
   return null
 }
 
 function board() {
-  const plan = readFileSync(`${DIR}/PLAN.md`, 'utf8')
-  const progress = readFileSync(`${DIR}/PROGRESS.md`, 'utf8')
-  const b = parseBoard(DIR, plan, progress, Date.now())
-  const touched = Math.max(statSync(`${DIR}/PLAN.md`).mtimeMs, statSync(`${DIR}/PROGRESS.md`).mtimeMs)
-  const l = loop()
-  // PLAN.md 옆 acceptance.json: 없으면 표시 없음, 못 읽는 형식이면 경고 한 줄만
-  let ac = {}
-  try {
-    if (existsSync(`${DIR}/acceptance.json`)) {
-      const a = parseAcceptance(readFileSync(`${DIR}/acceptance.json`, 'utf8'))
-      ac = a ? { acceptance: a } : { acceptanceInvalid: true }
-    }
-  } catch { /* 표시 없이 보드만 */ }
-  const bb = { ...b, ...ac }
-  return { ...bb, summary: summaryLine(b), touched, blockedGate: blockedGate(bb), acceptanceLine: acceptanceLine(bb), acceptanceWarn: bb.acceptanceInvalid ? ACCEPTANCE_WARN : '', ...(l ? { loop: l, loopInfo: loopInfo(l), loopGate: loopGate(l) } : {}) }
+  return readBoard(DIR, {
+    plan: readFileSync(join(DIR, 'PLAN.md'), 'utf8'),
+    progress: readFileSync(join(DIR, 'PROGRESS.md'), 'utf8'),
+    validation: optional('VALIDATION.md'),
+    acceptance: optional('acceptance.json'),
+    goalCommand: optional('goal-command.md'),
+    loop: loop(),
+  })
 }
 
-const run = (cmd, argv, ms = 8000) => new Promise((ok, fail) =>
-  execFile(cmd, argv, { timeout: ms, maxBuffer: 8 << 20 }, (e, out, err) => (e ? fail(new Error(String(err || e.message).trim().slice(0, 300))) : ok(out))))
+// 페이지에 보내는 것. 파일이 그대로면 글자 하나 다르지 않아야 한다(화면을 다시 그리지 않게) — 지금 시각을 넣지 않는다.
+// told: 답을 보내고 확인을 기다리는 부탁 번호
+function view(b, told) {
+  const check = c => ({ ...c, i: b.checks.indexOf(c) })
+  return {
+    ...b,
+    touched: Math.max(statSync(join(DIR, 'PLAN.md')).mtimeMs, statSync(join(DIR, 'PROGRESS.md')).mtimeMs),
+    summary: summaryLine(b, told),
+    far: farLine(b),
+    you: youLine(b),
+    rest: restLine(b),
+    nudges: [nudge(b, false), nudge(b, true)], // 받는 대화가 쉬고 있을 때 쓰는 말: 방금까지 일했을 때, 한동안 그대로일 때
+    steps: steps(b, told),
+    records: records(b),
+    openAsks: b.asks.flatMap((a, n) => (a.open ? [{ ...a, n, no: askNo(b, a), day: dayText(a.date), common: commonCaution(a), answers: a.answers.map(x => ({ ...x, confirm: whyConfirm(a, x.label) })) }] : [])),
+    musts: musts(b).map(check),
+    looks: looks(b).map(check),
+    warnings: warnings(b),
+    notes: notes(b),
+    actions: Object.fromEntries(['todo', 'doing', 'waiting', 'done'].map(s => [s, actionsFor(b, s).map(a => a[0])])),
+    acceptanceLine: acceptanceLine(b),
+    loopInfo: b.loop ? loopInfo(b.loop) : '',
+  }
+}
+
+// 화면에 그대로 보여 줄 말. 그 밖의 오류는 원문을 로그에만 적고 화면에는 무엇을 하면 되는지를 쉬운 말로 알린다
+const say = text => Object.assign(new Error(text), { say: true })
+let logged = ''
+function plain(e, otherwise) {
+  if (e?.say) return e.message
+  const raw = String(e?.stack ?? e)
+  if (raw !== logged) { logged = raw; console.error(new Date().toISOString(), raw) } // 2초마다 같은 오류가 쌓이지 않게
+  return e?.code === 'ENOENT' ? `골 폴더에서 PLAN.md나 PROGRESS.md를 찾지 못했습니다. 폴더를 옮겼으면 대화에 ${CODEX_ON ? '새 폴더 경로와 함께 "골 보드 켜 줘"라고' : '/playmaker web 뒤에 새 폴더 경로를 붙여'} 적어 주세요.` : otherwise
+}
+
+// late: 시간이 다 돼 멈춘 명령. 일이 됐는지는 알 수 없다
+const run = (cmd, argv, ms = 8000, env = process.env) => new Promise((ok, fail) =>
+  execFile(cmd, argv, { timeout: ms, maxBuffer: 8 << 20, env }, (e, out, err) => (e ? fail(Object.assign(new Error(String(err || e.message).trim().slice(0, 300)), { late: !!e.killed })) : ok(out))))
+
+// 골을 다시 시작하는 방법은 받는 세션에 따라 다르다
+const hostOf = a => (fromClaude.has(a.id) ? 'claude'
+  : /^codex(?:\/|$)/i.test(a.provider ?? '') ? 'codex'
+  : /^(?:opencode|copilot|gemini|cursor|pi|omp|amp|grok|kiro|qwen|kimi)(?:\/|$)/i.test(a.provider ?? '') ? 'other'
+  : 'claude')
 
 // 같은 프로젝트에서 도는 Paseo 세션 목록. `paseo ls`는 부를 때마다 node 프로세스를 새로 띄우므로,
-// 메시지를 보내거나 연결을 바꾼 뒤 2분만 4초 간격으로 보고 그 밖에는 30초 간격으로 본다.
+// 메시지를 보내거나 연결을 바꾼 뒤 2분만 4초 간격으로 보고, 답을 기다리는 동안은 10초, 그 밖에는 30초 간격으로 본다.
 let agentsCache = { at: 0, list: [] }
 let activeUntil = 0
 const watchClosely = () => { activeUntil = Date.now() + 120_000; agentsCache.at = 0 }
-async function agents() {
+const linked = a => !!link && (a.id === link.agentId || a.id.startsWith(link.agentId) || a.shortId === link.agentId)
+// 한 번에 하나만 묻고 모두 그 답을 쓴다. 늦게 온 옛 목록이 새 목록을 덮지 않게
+let asking = null
+const agents = () => (asking ??= readAgents().finally(() => { asking = null }))
+async function readAgents() {
   if (!PASEO) return []
-  if (Date.now() - agentsCache.at < (agentsCache.failed || Date.now() < activeUntil ? 4000 : 30_000)) return agentsCache.list
+  const every = agentsCache.failed || Date.now() < activeUntil ? 4000 : lock ? 10_000 : 30_000
+  if (Date.now() - agentsCache.at < every) return agentsCache.list
   try {
     const all = JSON.parse(await run(PASEO, ['ls', '--json']))
     const home = homedir()
     const mine = all.filter(a => {
+      if (linked(a)) return true // 연결된 대화는 다른 폴더에 있거나 한 시간 쉬어 닫혀도 그대로 둔다. 글을 보내면 Paseo가 다시 깨운다
       if (a.status === 'closed') return false
       const cwd = resolve(String(a.cwd ?? '').replace(/^~(?=\/|$)/, home))
       return PROJECT ? cwd === PROJECT : DIR === cwd || DIR.startsWith(cwd + '/')
     })
-    agentsCache = { at: Date.now(), list: mine.map(a => ({ id: a.id, shortId: a.shortId, name: a.name, status: a.status })) }
+    agentsCache = { at: Date.now(), list: mine.map(a => ({ id: a.id, shortId: a.shortId, name: a.name, status: a.status, host: hostOf(a), saidAt: Date.parse(a.lastUserMessageAt ?? '') || 0, movedAt: Date.parse(a.updatedAt ?? '') || 0 })) }
   } catch { agentsCache = { ...agentsCache, at: Date.now(), failed: true } } // 못 읽었으면 4초 뒤에 다시 묻는다
   return agentsCache.list
 }
 
+const publicLink = a => ({ id: a.id, name: a.name, status: a.status, host: a.host })
+
 async function linkInfo() {
-  if (CODEX_ON) return { paseo: true, codex: true, link: { ...CODEX_LINK }, agents: [{ ...CODEX_LINK }] }
-  if (!PASEO) return { paseo: false }
+  if (CODEX_ON) return { host: HOST, link: publicLink(CODEX_LINK), agents: [] }
   const list = await agents()
-  const cur = link && list.find(a => a.id === link.agentId || a.id.startsWith(link.agentId) || a.shortId === link.agentId)
-  return { paseo: true, link: cur ? { ...cur } : null, agents: list }
+  const cur = list.find(linked)
+  return { host: HOST, link: cur ? publicLink(cur) : null, agents: list.map(publicLink) }
 }
 
 function setLink(agentId, mode) {
   if (!agentId) return
+  if (mode !== 'user') fromClaude.add(agentId)
   // auto(세션 시작): 연결이 없거나 연결된 세션이 사라졌을 때만. explicit(/playmaker)·user(화면에서 선택): 항상 바꾼다
-  if (mode === 'auto' && link && agentsCache.list.some(a => a.id === link.agentId)) return
+  if (mode === 'auto' && agentsCache.list.some(linked)) return
   link = { agentId, by: mode }
+  agentsCache.at = 0
 }
 
-async function send(text, task, label) {
+// ── 보낸 뒤 잠금 ─────────────
+// 보낸 글의 답이 끝날 때까지 새로 보내지 않는다(반대 지시가 이어서 들어가는 것 방지).
+// "끝났다"고 말하는 것은 끝난 것을 본 때뿐이다: 보낸 부탁이 기록에서 풀렸거나(settled) 아직인 까닭이 적혔거나(checked), 세션이 일하다 멈춘 것을 보았을 때(ended·failed).
+// 알 수 없으면(Codex, 이미 일하던 세션에 끼워 넣은 질문) 답을 보낸 것은 계속 잠그고, 묻기만 한 것은 1분 뒤 풀되 끝났다고 말하지 않는다(unknown).
+const WAIT_MS = Number(args['wait-ms'] ?? 60_000)
+let lock = null
+let ended = null
+
+function release(how) {
+  ended = { label: lock.label, to: lock.to, at: lock.at, unsure: lock.unsure, how, endedAt: Date.now() }
+  lock = null
+}
+
+function checkLock(b, list) {
+  if (!lock || lock.sending) return
+  const waited = Date.now() - lock.at
+  if (handled(b, lock.about)) return release(b.asks.some(a => a.open && lock.about.some(p => p.id === a.id)) ? 'checked' : 'settled')
+  if (CODEX_ON) { if (!lock.picks.length && waited > WAIT_MS) release('unknown'); return }
+  const a = list.find(x => x.id === lock.agent)
+  if (!a) { if (!agentsCache.failed) release('gone'); return }
+  if (a.status === 'running' || a.status === 'initializing') {
+    lock.seen = true
+    if (lock.wasRunning && !lock.picks.length && waited > WAIT_MS) release('unknown')
+    return
+  }
+  // 4초 간격 사이에 시작하고 끝난 짧은 답: 이 글이 도착한 뒤에 세션이 움직였고, 보낸 지 5초 넘어 읽은 목록에서 쉬고 있다
+  const quick = a.saidAt >= lock.at - 5000 && a.movedAt > a.saidAt && agentsCache.at - lock.at > 5000
+  if (lock.seen || quick) return release(a.status === 'error' ? 'failed' : 'ended')
+  if (waited > WAIT_MS) release('unknown')
+}
+
+const SEND_MS = Number(args['send-ms'] ?? 60_000) // Paseo는 받는 대화가 일을 시작해야 돌아온다. 쉬던 대화를 깨우면 십몇 초가 걸리기도 한다
+async function deliver(to, text) {
+  if (CODEX_ON) return run(CODEX, ['queue', '--thread', THREAD, '--message', text], SEND_MS)
+  const argv = ['send', to.id, '--no-wait', '--json', '--prompt', text]
+  // 화면에서 사람이 누른 글이다. 이 서버는 세션이 띄워서 그 세션의 PASEO_AGENT_ID를 물려받았는데, 그대로 두면
+  // "다른 에이전트의 메시지"로 도착해 사람의 승인으로 쳐 주지 않는다. 사람이 보낸 글의 기본 동작(하던 일을 끊음)은 쓰지 않는다
+  const { PASEO_AGENT_ID: _, ...person } = process.env
+  try {
+    return await run(PASEO, [...argv, '--behavior', 'steer'], SEND_MS, person)
+  } catch (e) {
+    if (!/unknown option/i.test(e.message)) throw e
+    return run(PASEO, argv, SEND_MS) // --behavior가 없는 옛 Paseo
+  }
+}
+
+async function send(order) {
+  const wait = () => { if (lock) throw say(`먼저 보낸 글(「${lock.label}」)의 답을 기다리는 중이라 보내지 않았습니다.`) }
+  wait()
+  agentsCache.at = 0 // 30초 전 목록이 아니라 지금 상태를 보고 보낸다
   const info = await linkInfo()
-  if (!info.link) throw new Error('연결된 세션이 없습니다')
-  if (CODEX_ON) await run(CODEX, ['queue', '--thread', THREAD, '--message', text], 15000)
-  else await run(PASEO, ['send', info.link.id, '--no-wait', '--json', '--prompt', text], 15000)
+  if (!info.link) throw say('연결된 대화가 없어 보내지 않았습니다. 받을 대화를 골라 주세요.')
+  const made = compose(board(), order, info.link.host)
+  if ('error' in made) throw say(made.error)
+  wait()
+  lock = { label: made.label, to: info.link.name, agent: info.link.id, at: Date.now(), picks: order.kind === 'answer' ? order.picks.map(p => ({ id: p.id, label: p.label })) : [], about: made.about, wasRunning: info.link.status === 'running', seen: false, sending: true, unsure: false }
+  try { await deliver(info.link, made.text) } catch (e) {
+    plain(e)
+    // 시간이 다 돼 멈춘 것이면 이미 건너갔을 수 있다. 잠금을 두고, 받는 대화를 먼저 보게 한다
+    if (!e.late) { lock = null; throw say(`보내지 못했습니다. ${CODEX_ON ? 'Codex 대화가 열려 있는지' : 'Paseo가 켜져 있는지'} 본 뒤 다시 눌러 주세요.`) }
+    lock.unsure = true
+  }
+  lock.sending = false
+  ended = null
   watchClosely()
-  sent.unshift({ at: Date.now(), to: info.link.name, task, label, text })
+  sent.unshift({ at: lock.at, to: info.link.name, task: made.task, label: made.label, note: order.kind === 'task' && order.act === undefined ? order.text : '' })
   sent.length = Math.min(sent.length, 30)
   return info.link
 }
 
+// 아직 보내는 중이면 잠긴 것으로 알리지 않는다. 화면이 "보냈습니다"라고 먼저 말하지 않게
+const publicLock = () => (lock && !lock.sending ? { label: lock.label, to: lock.to, at: lock.at, picks: lock.picks, unsure: lock.unsure } : null)
+
 function body(req) {
   return new Promise((ok, fail) => {
     let s = ''
-    req.on('data', c => { s += c; if (s.length > 64 << 10) { fail(new Error('too large')); req.destroy() } })
+    req.setEncoding('utf8') // 조각 사이에 걸친 한글이 깨지지 않게
+    req.on('data', c => { s += c; if (s.length > 256 << 10) { fail(new Error('too large')); req.destroy() } })
     req.on('end', () => { try { ok(s ? JSON.parse(s) : {}) } catch (e) { fail(e) } })
   })
 }
 
+// 페이지가 보낸 주문을 아는 모양으로만 옮긴다. on과 label은 누를 때 화면에 보이던 글이다
+function orderOf(v) {
+  const num = x => (Number.isInteger(x) && x >= 0 ? x : undefined)
+  const str = x => (typeof x === 'string' ? x : undefined)
+  if (v.kind === 'answer') return { kind: 'answer', picks: (Array.isArray(v.picks) ? v.picks : []).slice(0, 50).map(p => ({ n: num(p?.n), id: String(p?.id ?? ''), label: String(p?.label ?? ''), on: str(p?.on) })) }
+  if (v.kind === 'still' || v.kind === 'explain') return { kind: v.kind, n: num(v.n), id: str(v.id) }
+  if (v.kind === 'look') return { kind: 'look', i: num(v.i) ?? -1, on: str(v.on) }
+  if (v.kind === 'task') return { kind: 'task', ms: String(v.ms ?? ''), i: num(v.i) ?? -1, act: num(v.act), label: str(v.label), text: str(v.text), on: str(v.on) }
+  throw say('알 수 없는 요청입니다.')
+}
+
+// 이 컴퓨터를 가리키는 이름으로 온 요청만 받는다. 다른 도메인이 127.0.0.1을 가리키게 해 골 기록과 토큰을 읽어 가지 못하게
+const local = host => /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(host)
+
 // 쓰기 요청 검사: 이 서버가 내준 토큰 + 같은 출처(다른 웹페이지가 몰래 보내는 것 차단)
 function allowed(req) {
   const origin = req.headers.origin
-  if (origin && origin !== `http://127.0.0.1:${port}`) return false
+  if (origin && origin !== `http://${req.headers.host}`) return false
   return req.headers['x-playmaker-token'] === TOKEN
 }
 
 const LOGO = readFileSync(new URL('../assets/logo.svg', import.meta.url))
-
-// 라이트 테마 색. 시스템이 라이트면 자동으로, 상단 테마 버튼으로 고르면 그대로 쓴다.
-const LIGHT = '--bg:#fcfcfd;--bar:#fcfcfd;--lane:#f4f5f8;--card:#fff;--card-h:#fbfbfc;--line:#e6e7eb;--line2:#d9dbe0;--fg:#1b1c1f;--fg2:#3c3f45;--dim:#6b6f76;--faint:#a0a4ab;--todo:#a0a4ab;--doing:#e2b203;--wait:#e8790d'
-
-const PAGE = `<!doctype html>
-<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light">
-<title>playmaker</title>
-<link rel="icon" href="logo.svg" type="image/svg+xml">
-<style>
-:root{--bg:#0f1011;--bar:#0f1011;--lane:#141517;--card:#1b1c1f;--card-h:#212226;--line:#232428;--line2:#2e2f35;
---fg:#eeeff1;--fg2:#c4c6cc;--dim:#8a8f98;--faint:#5d6169;--todo:#8a8f98;--doing:#f2c94c;--wait:#f2994a;--done:#5e6ad2;--focus:#5e6ad2;
---font:"Inter Variable","Inter",-apple-system,BlinkMacSystemFont,"Pretendard","Apple SD Gothic Neo",system-ui,sans-serif}
-:root.light{${LIGHT}}
-@media (prefers-color-scheme:light){:root:not(.dark){${LIGHT}}}
-*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg)}
-body{font:13px/1.45 var(--font);-webkit-font-smoothing:antialiased;font-feature-settings:"cv11","ss01";display:flex;flex-direction:column}
-button{font:inherit;color:inherit}
-/* 상단 바 */
-.hd{height:44px;flex:none;display:flex;align-items:center;gap:8px;padding:0 12px;border-bottom:1px solid var(--line);background:var(--bar)}
-.hd .logo{width:20px;height:20px;flex:none}
-.crumb{display:flex;align-items:center;gap:6px;min-width:0;color:var(--dim)}.crumb b{color:var(--fg);font-weight:500}.crumb .goal{color:var(--fg2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.sp{flex:1}
-.live{display:flex;align-items:center;gap:6px;color:var(--faint);font-size:12px;white-space:nowrap}.live i{width:6px;height:6px;border-radius:50%;background:#4cb782}.live.off i{background:#eb5757}.live.off{color:#eb5757}
-.vs{display:inline-flex;border:1px solid var(--line2);border-radius:6px;overflow:hidden}
-.vs button{all:unset;cursor:pointer;display:flex;align-items:center;gap:5px;height:24px;padding:0 8px;color:var(--dim);font-size:12px}.vs button+button{border-left:1px solid var(--line2)}
-.vs button.on{background:var(--card-h);color:var(--fg)}.vs svg{width:14px;height:14px}
-.ib{all:unset;cursor:pointer;height:26px;padding:0 8px;border-radius:6px;color:var(--dim);font-size:12px;display:flex;align-items:center;gap:6px;border:1px solid transparent}.ib:hover{background:var(--card-h);color:var(--fg)}.ib.on{color:var(--fg);border-color:var(--line2)}
-kbd{font:10.5px var(--font);color:var(--faint);border:1px solid var(--line2);border-radius:4px;padding:0 4px;line-height:15px}
-/* 마일스톤 탭 */
-.tabs{flex:none;display:flex;align-items:center;gap:4px;padding:8px 12px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none}
-.tab{all:unset;cursor:pointer;display:flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:6px;color:var(--dim);white-space:nowrap;border:1px solid transparent}
-.tab:hover{background:var(--card-h);color:var(--fg2)}.tab.on{background:var(--card);border-color:var(--line2);color:var(--fg)}
-.tab .p{color:var(--faint);font-variant-numeric:tabular-nums}.tab svg{flex:none}
-.prog{margin-left:auto;display:flex;align-items:center;gap:7px;color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums;padding-left:12px}
-.loopbar{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;padding:7px 12px;border-bottom:1px solid var(--line);font-size:12.5px;color:var(--fg2)}
-.loopbar.done{color:var(--done)}.loopbar.gate{background:color-mix(in srgb,var(--wait) 12%,transparent)}.loopbar .gq{color:var(--wait);font-weight:600}
-.warn{margin:8px 12px 0;padding:7px 10px;border-radius:6px;font-size:12px;color:var(--fg2);background:color-mix(in srgb,var(--wait) 10%,transparent);border:1px solid color-mix(in srgb,var(--wait) 28%,transparent)}
-/* 골·마일스톤 개요 */
-.about{margin:8px 12px 0;border:1px solid var(--line);border-radius:8px;background:var(--lane);font-size:12.5px}
-.about summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:6px;padding:8px 11px;color:var(--dim)}.about summary::-webkit-details-marker{display:none}
-.about summary b{color:var(--fg);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.about[open] summary{border-bottom:1px solid var(--line)}
-.about .ab{padding:8px 11px 10px;display:grid;grid-template-columns:auto 1fr;gap:5px 12px;color:var(--fg2)}
-.about .ab>span:nth-child(odd){color:var(--faint);white-space:nowrap}.about .ab svg{vertical-align:-2px;margin-right:4px}
-.gh .ab{flex-basis:100%;color:var(--dim);font-weight:400;font-size:12px;margin-top:2px}
-main{flex:1;overflow:auto}
-/* 보드 */
-.board{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:10px 12px 16px;align-items:start}
-@media (max-width:560px){.board{grid-template-columns:1fr}.lane.doing{order:-1}}
-.lane{background:var(--lane);border-radius:8px;padding:0 6px 6px;min-width:0}
-.lh{display:flex;align-items:center;gap:8px;height:36px;padding:0 6px;font-weight:500;color:var(--fg)}
-.lh .c{color:var(--faint);font-weight:400;font-variant-numeric:tabular-nums}
-.card{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:9px 11px 10px;margin-bottom:6px;box-shadow:0 1px 1px rgba(0,0,0,.12);transition:background .12s,border-color .12s}
-.card:hover{background:var(--card-h);border-color:var(--line2)}
-.r1{display:flex;align-items:center;gap:6px;color:var(--faint);font-size:12px;font-variant-numeric:tabular-nums;margin-bottom:4px}.r1 svg{margin-left:auto}
-.ti{color:var(--fg);font-weight:500;line-height:1.4;word-break:keep-all;overflow-wrap:anywhere}
-.card.done .ti{color:var(--dim)}.card.inferred{border-style:dashed}
-.props{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}
-.pill{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 7px;border:1px solid var(--line2);border-radius:999px;color:var(--dim);font-size:11.5px;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
-.pill.urgent{color:var(--wait);border-color:color-mix(in srgb,var(--wait) 40%,var(--line2))}
-.empty{color:var(--faint);font-size:12px;padding:4px 6px 8px}
-.fold{display:flex;align-items:center;gap:8px;height:32px;padding:0 6px;color:var(--fg2)}.fold .c{margin-left:auto;color:var(--faint)}
-/* 리스트 */
-.list{padding:6px 0 16px}
-.gh{display:flex;flex-wrap:wrap;align-items:center;gap:0 8px;min-height:36px;padding:8px 14px;font-weight:500;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
-.gh .c{color:var(--faint);font-weight:400}.gh .pc{margin-left:auto;color:var(--dim);font-weight:400;font-variant-numeric:tabular-nums}
-.row{display:flex;align-items:center;gap:10px;height:38px;padding:0 14px;border-bottom:1px solid var(--line);color:var(--fg2)}
-.row:hover{background:var(--card-h)}.row .id{color:var(--faint);width:52px;flex:none;font-variant-numeric:tabular-nums}
-.row .tx{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg)}.row.done .tx{color:var(--dim)}
-.foot{flex:none;display:flex;gap:14px;align-items:center;height:30px;padding:0 12px;border-top:1px solid var(--line);color:var(--faint);font-size:11.5px;white-space:nowrap;overflow:hidden}
-.foot .d{margin-left:auto;overflow:hidden;text-overflow:ellipsis}
-.hidden{display:none!important}
-.card{cursor:pointer}.card.sel{border-color:var(--focus);box-shadow:0 0 0 1px var(--focus)}.row{cursor:pointer}
-/* 연결된 세션 */
-.lk{position:relative}
-.lkb{all:unset;cursor:pointer;display:flex;align-items:center;gap:6px;height:26px;padding:0 8px;border-radius:6px;border:1px solid var(--line2);color:var(--fg2);font-size:12px;max-width:220px}
-.lkb:hover{background:var(--card-h)}.lkb .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--todo)}.dot.running{background:var(--doing);box-shadow:0 0 0 3px color-mix(in srgb,var(--doing) 25%,transparent)}.dot.idle{background:#4cb782}.dot.none{background:transparent;border:1px dashed var(--faint)}
-.menu{position:absolute;right:0;top:32px;z-index:20;width:300px;max-height:360px;overflow:auto;background:var(--card);border:1px solid var(--line2);border-radius:8px;box-shadow:0 12px 32px rgba(0,0,0,.35);padding:4px}
-.menu .mh{padding:6px 8px;color:var(--faint);font-size:11.5px}
-.menu button{all:unset;cursor:pointer;display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;padding:6px 8px;border-radius:5px;color:var(--fg2);font-size:12.5px}
-.menu button:hover{background:var(--card-h);color:var(--fg)}.menu button .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.menu button .ck{color:var(--focus)}
-/* 상세 패널 (Linear 이슈 미리보기) */
-.peek{position:fixed;top:0;right:0;bottom:0;width:min(400px,100%);z-index:30;background:var(--card);border-left:1px solid var(--line2);display:flex;flex-direction:column;transform:translateX(100%);transition:transform .18s ease}
-.peek.on{transform:none;box-shadow:-16px 0 40px rgba(0,0,0,.35)}
-.ph{display:flex;align-items:center;gap:8px;height:44px;padding:0 12px;border-bottom:1px solid var(--line);color:var(--faint);font-size:12px}
-.ph .x{all:unset;cursor:pointer;margin-left:auto;width:24px;height:24px;display:grid;place-items:center;border-radius:5px;color:var(--dim)}.ph .x:hover{background:var(--card-h);color:var(--fg)}
-.pb{flex:1;overflow:auto;padding:14px 16px}
-.pt{font-size:16px;font-weight:600;line-height:1.4;margin:0 0 12px;word-break:keep-all}
-.kv{display:grid;grid-template-columns:72px 1fr;gap:8px 10px;align-items:center;font-size:12.5px;margin-bottom:16px}.kv span:nth-child(odd){color:var(--faint)}.kv .v{display:flex;align-items:center;gap:6px;color:var(--fg2)}
-.sec{color:var(--faint);font-size:11.5px;font-weight:500;margin:14px 0 8px;text-transform:none}
-.acts{display:flex;flex-direction:column;gap:6px}
-.act{all:unset;cursor:pointer;display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line2);border-radius:6px;color:var(--fg);font-size:12.5px}
-.act:hover{background:var(--card-h);border-color:var(--faint)}.act.primary{border-color:color-mix(in srgb,var(--focus) 60%,var(--line2));background:color-mix(in srgb,var(--focus) 12%,transparent)}
-.act small{margin-left:auto;color:var(--faint);font-size:11px}
-.ta{width:100%;min-height:84px;resize:vertical;background:var(--bg);color:var(--fg);border:1px solid var(--line2);border-radius:6px;padding:8px 10px;font:13px/1.45 var(--font);outline:none}.ta:focus{border-color:var(--focus)}
-.sendrow{display:flex;align-items:center;gap:8px;margin-top:6px}.sendrow .hint{color:var(--faint);font-size:11px}
-.btn{all:unset;cursor:pointer;margin-left:auto;height:28px;padding:0 12px;border-radius:6px;background:var(--focus);color:#fff;font-size:12.5px;font-weight:500;display:flex;align-items:center}.btn[disabled]{opacity:.45;cursor:default}
-.banner{display:flex;gap:8px;align-items:flex-start;padding:9px 10px;border-radius:6px;margin-bottom:12px;font-size:12px;color:var(--fg2);background:color-mix(in srgb,var(--focus) 10%,transparent);border:1px solid color-mix(in srgb,var(--focus) 35%,transparent)}.banner.busy{background:color-mix(in srgb,var(--doing) 9%,transparent);border-color:color-mix(in srgb,var(--doing) 30%,transparent)}.banner b{color:var(--fg);font-weight:500}
-.act[disabled]{opacity:.45;cursor:default}.act .ok{margin-left:auto;color:var(--focus);font-size:11px}
-.nolink{padding:10px;border:1px dashed var(--line2);border-radius:6px;color:var(--dim);font-size:12px}
-.log{display:flex;flex-direction:column;gap:6px}.log div{border-left:2px solid var(--line2);padding:2px 0 2px 8px;color:var(--fg2);font-size:12px;white-space:pre-wrap;word-break:break-word}.log time{display:block;color:var(--faint);font-size:11px}
-.toast{position:fixed;left:50%;bottom:44px;transform:translateX(-50%) translateY(20px);opacity:0;z-index:40;background:var(--card);border:1px solid var(--line2);border-radius:8px;padding:8px 12px;font-size:12.5px;box-shadow:0 8px 24px rgba(0,0,0,.35);transition:all .18s;pointer-events:none}.toast.on{opacity:1;transform:translateX(-50%)}.toast.err{border-color:#eb5757}
-</style></head><body>
-<header class="hd">
-  <img class="logo" src="logo.svg" alt="">
-  <div class="crumb"><b>playmaker</b><span>›</span><span class="goal" id="goal"></span></div>
-  <span class="sp"></span>
-  <span id="live" class="live"><i></i><span>실시간</span></span>
-  <div class="lk hidden" id="lk"><button class="lkb" id="lkb" title="골 작업 세션 (메시지를 받을 세션)"><span class="dot none" id="lkd"></span><span class="nm" id="lkn">세션 연결</span><svg width="10" height="10" viewBox="0 0 10 10"><path d="M2.5 4l2.5 2.5L7.5 4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></button><div class="menu hidden" id="menu"></div></div>
-  <button class="ib" id="vTheme" title="테마 바꾸기 (T)"></button>
-  <button class="ib" id="vDone" title="완료 작업 펼치기 (D)">완료 펼치기 <kbd>D</kbd></button>
-  <div class="vs"><button id="vBoard" class="on" title="보드 (1)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2.5" width="3.3" height="11" rx="1"/><rect x="6.35" y="2.5" width="3.3" height="7.5" rx="1"/><rect x="10.7" y="2.5" width="3.3" height="9.5" rx="1"/></svg>보드</button><button id="vList" title="리스트 (2)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M5.5 4h8M5.5 8h8M5.5 12h8"/><circle cx="2.6" cy="4" r=".6" fill="currentColor"/><circle cx="2.6" cy="8" r=".6" fill="currentColor"/><circle cx="2.6" cy="12" r=".6" fill="currentColor"/></svg>리스트</button></div>
-</header>
-<div class="loopbar hidden" id="loop"></div>
-<nav class="tabs" id="tabs"></nav>
-<div id="warn"></div>
-<details class="about" id="about" open></details>
-<main><section class="board" id="board"></section><section class="list hidden" id="list"></section></main>
-<footer class="foot" id="foot"></footer>
-<aside class="peek" id="peek"><div class="ph"><span id="pid"></span><button class="x" id="px" title="닫기 (Esc)">✕</button></div><div class="pb" id="pb"></div></aside>
-<div class="toast" id="toast"></div>
-<script>
-const THEMES=['auto','light','dark'],THEME_LABEL={auto:'시스템',light:'라이트',dark:'다크'}
-function savedTheme(){const q=new URLSearchParams(location.search).get('theme');if(THEMES.includes(q))return q;const m=document.cookie.match(/(?:^|; )pm_theme=(auto|light|dark)/);return m?m[1]:'auto'}
-let theme=savedTheme()
-function applyTheme(){const r=document.documentElement;r.classList.toggle('light',theme==='light');r.classList.toggle('dark',theme==='dark');const b=document.getElementById('vTheme');if(b)b.textContent='테마: '+THEME_LABEL[theme]}
-function cycleTheme(){theme=THEMES[(THEMES.indexOf(theme)+1)%THEMES.length];document.cookie='pm_theme='+theme+'; path=/; max-age=31536000; samesite=strict';applyTheme()}
-applyTheme()
-document.getElementById('vTheme').onclick=cycleTheme
-const COLOR={todo:'var(--todo)',doing:'var(--doing)',waiting:'var(--wait)',done:'var(--done)'}
-const LABEL={todo:'대기',doing:'진행',waiting:'사람 대기',done:'완료'}
-const ICON={
-todo:'<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.6" fill="none" stroke="var(--todo)" stroke-width="1.5"/></svg>',
-doing:'<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.6" fill="none" stroke="var(--doing)" stroke-width="1.5"/><path d="M7 3.6A3.4 3.4 0 0 1 7 10.4Z" fill="var(--doing)"/></svg>',
-waiting:'<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.6" fill="none" stroke="var(--wait)" stroke-width="1.5"/><rect x="4.9" y="4.4" width="1.5" height="5.2" rx=".5" fill="var(--wait)"/><rect x="7.6" y="4.4" width="1.5" height="5.2" rx=".5" fill="var(--wait)"/></svg>',
-done:'<svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6.3" fill="var(--done)"/><path d="M4.3 7.2l1.8 1.8 3.6-3.8" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>'}
-const URGENT='<svg width="12" height="12" viewBox="0 0 12 12"><rect x=".5" y=".5" width="11" height="11" rx="3" fill="var(--wait)"/><path d="M6 3v3.6" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/><circle cx="6" cy="8.7" r=".85" fill="#fff"/></svg>'
-const msState=m=>m.status==='done'?'done':m.status==='current'?(m.waiting?'waiting':'doing'):'todo'
-let uid=0
-function diamond(m,size){const s=size||12,st=msState(m),n=m.tasks.filter(t=>t.state==='done').length,p=m.tasks.length?n/m.tasks.length:0,id='dm'+(uid++),c=st==='todo'?'var(--todo)':COLOR[st]
-  return '<svg width="'+s+'" height="'+s+'" viewBox="0 0 12 12"><defs><clipPath id="'+id+'"><rect x="0" y="'+(12-12*p)+'" width="12" height="12"/></clipPath></defs><path d="M6 1l5 5-5 5-5-5z" fill="none" stroke="'+c+'" stroke-width="1.4" stroke-linejoin="round"/><path d="M6 3.1L8.9 6 6 8.9 3.1 6z" fill="'+c+'" clip-path="url(#'+id+')"/></svg>'}
-function ring(p){const r=6,c=2*Math.PI*r;return '<svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="'+r+'" fill="none" stroke="var(--line2)" stroke-width="2"/><circle cx="8" cy="8" r="'+r+'" fill="none" stroke="var(--done)" stroke-width="2" stroke-dasharray="'+(c*p)+' '+c+'" transform="rotate(-90 8 8)" stroke-linecap="round"/></svg>'}
-const pct=m=>{const n=m.tasks.filter(t=>t.state==='done').length;return m.tasks.length?Math.round(n/m.tasks.length*100):0}
-const TOKEN='__TOKEN__'
-let aboutOpen=true,view='board',open=false,filter='all',last='',cache=null,seen=0,sel=null,menuOn=false
-const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))
-const $=id=>document.getElementById(id)
-const tid=(m,t,i)=>t.id||('M'+m.id+'-'+(i+1))
-function card(m,t,i){
-  const k=m.id+':'+i
-  return '<div class="card '+t.state+(t.inferred&&t.state!=='done'?' inferred':'')+(sel===k?' sel':'')+'" data-k="'+esc(k)+'"><div class="r1">'+esc(tid(m,t,i))+ICON[t.state]+'</div><div class="ti">'+esc(t.text)+'</div><div class="props">'
-   +(t.state==='waiting'?'<span class="pill urgent">'+URGENT+'사람 확인 필요</span>':'')
-   +'<span class="pill" title="M'+esc(m.id)+' '+esc(m.name)+'">'+diamond(m)+esc(m.name)+' · '+pct(m)+'%</span></div></div>'}
-function tint(st){return 'background:color-mix(in srgb,'+COLOR[st]+' 9%,transparent)'}
-function render(b){
-  const ms=b.milestones,shown=filter==='all'?ms:ms.filter(m=>m.id===filter)
-  $('goal').textContent=b.goal||'(골 문장 없음)';document.title=(b.goal?b.goal+' — ':'')+'playmaker'
-  const allT=ms.flatMap(m=>m.tasks),doneN=allT.filter(t=>t.state==='done').length,p=allT.length?doneN/allT.length:0
-  $('tabs').innerHTML='<button class="tab'+(filter==='all'?' on':'')+'" data-f="all">전체 <span class="p">'+allT.length+'</span></button>'
-    +ms.map(m=>'<button class="tab'+(filter===m.id?' on':'')+'" data-f="'+esc(m.id)+'">'+diamond(m)+'M'+esc(m.id)+' '+esc(m.name)+' <span class="p">'+pct(m)+'%</span></button>').join('')
-    +'<span class="prog">'+ring(p)+doneN+'/'+allT.length+' 완료 · '+Math.round(p*100)+'%</span>'
-  $('tabs').querySelectorAll('.tab').forEach(el=>el.onclick=()=>{filter=el.dataset.f;render(cache)})
-  const cur=filter==='all'?null:ms.find(m=>m.id===filter)
-  const row=(k,v)=>v?'<span>'+k+'</span><span>'+v+'</span>':''
-  const body=cur?row('목적',esc(cur.purpose))+row('하는 일',esc(cur.scope))+row('다 되면',esc(cur.doneWhen))
-    :row('목표',esc(b.goal))+ms.map(m=>row(diamond(m)+'M'+esc(m.id),'<b>'+esc(m.name)+'</b>'+(m.purpose||m.scope?' — '+esc(m.purpose||m.scope):''))).join('')
-  $('about').innerHTML='<summary><b>'+(cur?'M'+esc(cur.id)+' '+esc(cur.name):'골 개요')+'</b><span>'+(cur?'이 마일스톤이 하는 일':'목표와 마일스톤별 할 일')+'</span></summary><div class="ab">'+(body||'<span></span><span>PLAN.md에 설명이 없습니다</span>')+'</div>'
-  $('about').open=aboutOpen
-  const L=b.loop,bar=!!(L||b.blockedGate||b.acceptanceLine||b.acceptanceWarn),gate=b.loopGate||b.blockedGate
-  $('loop').className='loopbar'+(bar?'':' hidden')+(L&&L.status==='done'?' done':'')+(gate?' gate':'')
-  $('loop').innerHTML=(b.blockedGate?'<span class="gq">'+esc(b.blockedGate)+'</span>':'')+(L?(b.loopGate?'<span class="gq">'+esc(b.loopGate)+'</span>':'')+'<span>'+esc(b.loopInfo)+'</span>':'')+(b.acceptanceLine?'<span>'+esc(b.acceptanceLine)+'</span>':'')+(b.acceptanceWarn?'<span>'+esc(b.acceptanceWarn)+'</span>':'')
-  $('warn').innerHTML=(b.mismatch||[]).map(x=>'<div class="warn">⚠ '+esc(x)+'</div>').join('')
-  const all=shown.flatMap(m=>m.tasks.map((t,i)=>[m,t,i])),pick=s=>all.filter(([,t])=>s.includes(t.state))
-  const todo=pick(['todo']),doing=pick(['doing','waiting']).sort((a,c)=>(c[1].state==='waiting')-(a[1].state==='waiting')),done=pick(['done'])
-  const cards=l=>l.length?l.map(([m,t,i])=>card(m,t,i)).join(''):'<div class="empty">없음</div>'
-  const doneBody=open?cards(done):(shown.map(m=>[m,m.tasks.filter(t=>t.state==='done').length]).filter(x=>x[1]).map(([m,n])=>'<div class="fold">'+diamond(m)+esc(m.name)+'<span class="c">'+n+'건</span></div>').join('')||'<div class="empty">아직 없음</div>')
-  const lane=(k,l,body)=>'<div class="lane '+k+'"><div class="lh">'+ICON[k]+LABEL[k]+'<span class="c">'+l.length+'</span></div>'+body+'</div>'
-  $('board').innerHTML=lane('todo',todo,cards(todo))+lane('doing',doing,cards(doing))+lane('done',done,doneBody)
-  $('list').innerHTML=shown.map(m=>{const st=msState(m),n=m.tasks.filter(t=>t.state==='done').length
-    const rows=m.status==='done'&&!open?'':m.tasks.map((t,i)=>'<div class="row '+t.state+'" data-k="'+esc(m.id+':'+i)+'">'+ICON[t.state]+'<span class="id">'+esc(tid(m,t,i))+'</span><span class="tx">'+esc(t.text)+'</span>'+(t.state==='waiting'?'<span class="pill urgent">'+URGENT+'사람 확인</span>':'<span class="pill">'+LABEL[t.state]+'</span>')+'</div>').join('')
-    return '<div class="gh" style="'+tint(st)+'">'+diamond(m,13)+'M'+esc(m.id)+' '+esc(m.name)+'<span class="c">'+m.tasks.length+'</span><span class="pc">'+n+'/'+m.tasks.length+' · '+pct(m)+'%</span>'+(m.purpose||m.scope?'<span class="ab">'+esc(m.purpose||m.scope)+'</span>':'')+'</div>'+rows}).join('')
-  const legacy=ms.length&&ms.every(m=>m.source==='legacy')
-  seen=b.touched
-  $('foot').innerHTML=(legacy?'<span>점선 카드는 마일스톤 기록에서 추정한 작업</span>':'')+(b.lastValidation?'<span>최근 검증 · '+esc(b.lastValidation)+'</span>':'')+'<span id="ago"></span><span class="d">'+esc(b.dir)+'</span>'
-  document.querySelectorAll('[data-k]').forEach(el=>el.onclick=()=>openPeek(el.dataset.k))
-  renderLink(b);if(sel)renderPeek()
-  ago()}
-$('about').addEventListener('toggle',()=>{aboutOpen=$('about').open})
-function findTask(k){if(!cache||!k)return null;const [mid,i]=k.split(':'),m=cache.milestones.find(x=>x.id===mid);return m&&m.tasks[+i]?{m,t:m.tasks[+i],i:+i}:null}
-function renderLink(b){const on=!!b.paseo;$('lk').classList.toggle('hidden',!on);if(!on)return
-  const l=b.link;$('lkd').className='dot '+(l?l.status:'none');$('lkn').textContent=l?l.name:'세션 연결 안 됨';$('lkb').title=l?'메시지를 받을 골 작업 세션: '+l.name+' ('+(l.status==='running'?'작업 중':'대기 중')+')':'메시지를 받을 세션을 고르세요'
-  if(menuOn)renderMenu(b)}
-function renderMenu(b){$('menu').innerHTML='<div class="mh">메시지를 받을 골 작업 세션</div>'+((b.agents||[]).map(a=>'<button data-a="'+esc(a.id)+'"><span class="dot '+esc(a.status)+'"></span><span class="nm">'+esc(a.name)+'</span>'+(b.link&&b.link.id===a.id?'<span class="ck">✓</span>':'')+'</button>').join('')||'<div class="mh">이 프로젝트에서 도는 Paseo 세션이 없습니다</div>')
-  $('menu').querySelectorAll('[data-a]').forEach(el=>el.onclick=async()=>{menuOn=false;$('menu').classList.add('hidden');await post('api/link',{agentId:el.dataset.a,mode:'user'});last='';tick()})}
-async function post(u,v){const r=await fetch(u,{method:'POST',headers:{'content-type':'application/json','x-playmaker-token':TOKEN},body:JSON.stringify(v)});return r.json()}
-function toast(t,err){const el=$('toast');el.textContent=t;el.className='toast on'+(err?' err':'');clearTimeout(toast.h);toast.h=setTimeout(()=>el.className='toast',2600)}
-const ACTS={
- waiting:[['승인하고 진행','이 작업은 승인합니다. 진행하고, 시작하면 PLAN.md의 이 작업 마커를 [>]로 바꿔 주세요.',1],['무엇을 확인해야 하나?','이 작업에서 제가 무엇을 확인하거나 결정해야 하는지, 선택지가 있으면 선택지와 추천을 짧게 알려 주세요.'],['보류','이 작업은 보류합니다. 다른 작업을 먼저 진행하고, 보류 사유를 PROGRESS.md에 남겨 주세요.']],
- doing:[['진행 상황 알려줘','이 작업을 지금 어디까지 했고 남은 게 무엇인지 짧게 알려 주세요.',1],['막힌 게 있나?','이 작업에서 막힌 부분이 있으면 무엇이 필요한지 알려 주세요. 없으면 계속 진행해 주세요.']],
- todo:[['이것부터 해','이 작업을 다음 작업으로 먼저 진행해 주세요.',1],['계획 설명해','이 작업을 어떻게 할 계획인지 짧게 설명해 주세요. 아직 시작하지는 마세요.']],
- done:[['결과 보여줘','이 작업의 결과물과 확인 방법을 짧게 알려 주세요.',1],['다시 검증해','이 작업이 실제로 끝났는지 다시 검증하고 결과를 알려 주세요. 문제가 있으면 마커를 [>]로 되돌려 주세요.']]}
-// insane-loop가 붙은 골(LOOP.md)에서만 뒤에 덧붙는 행동. hooks/parse.ts의 LOOP_ACTIONS와 같은 문구
-const LOOP_ACTS={
- waiting:[['gate 답하기','insane-loop가 기다리는 판단 질문(LOOP.md gate_pending)을 보여 주세요. 제가 답하면 그 답으로 PLAN·PRD를 갱신하고 /insane-loop로 재진입해 이어가 주세요.']],
- doing:[['접근 바꿔서 다시','이 작업을 insane-loop 사다리 2단으로 처리해 주세요. LOOP.md의 reviewer 설정으로 접근을 바꿔 다시 시도하고 회차 기록을 남겨 주세요.']],
- done:[['DoD 다시 판정','VALIDATION 전체를 다시 실행해 insane-loop DoD(전체 통과 + blocking 가정 0)를 판정하고 LOOP.md에 회차로 기록해 주세요.']]}
-// goaljaby 0.9 BLOCKED 종료가 PROGRESS.md에 있을 때만 덧붙는 행동. hooks/parse.ts의 BLOCKED_ACTIONS와 같은 문구
-const BLOCKED_ASK=['막힘 답하기','PROGRESS.md의 최신 BLOCKED 줄(사유·시도 3개·다음 안전한 선택지)을 보여 주세요. 제가 선택지를 고르거나 답하면 그대로 막힘을 풀고, 막힌 작업의 PLAN.md 마커를 갱신해 골을 이어가 주세요.']
-const BLOCKED_ACTS={waiting:[BLOCKED_ASK],doing:[BLOCKED_ASK]}
-const actsOf=s=>(ACTS[s]||[]).concat(cache&&cache.loop?LOOP_ACTS[s]||[]:[]).concat(cache&&cache.blockedGate?BLOCKED_ACTS[s]||[]:[])
-function msgFor(x,body){return '[playmaker · '+tid(x.m,x.t,x.i)+'] '+x.t.text+'\\n(M'+x.m.id+' '+x.m.name+' · 지금 상태: '+LABEL[x.t.state]+')\\n\\n'+body}
-function openPeek(k){sel=k;$('peek').classList.add('on');renderPeek(true);document.querySelectorAll('.card').forEach(el=>el.classList.toggle('sel',el.dataset.k===k))}
-function closePeek(){sel=null;$('peek').classList.remove('on');document.querySelectorAll('.card.sel').forEach(el=>el.classList.remove('sel'))}
-function renderPeek(fresh){const x=findTask(sel);if(!x){closePeek();return}
-  const draft=fresh?'':($('ta')?$('ta').value:''),l=cache.link
-  $('pid').textContent=tid(x.m,x.t,x.i)
-  const id=tid(x.m,x.t,x.i),mine=(cache.sent||[]).filter(s=>s.task===id),lastS=mine[0]
-  // 보낸 뒤 세션이 답을 마칠 때까지(작업 중 → 대기) 이 작업의 빠른 행동은 잠근다. 반대 지시가 연달아 들어가는 것 방지
-  const pending=!!(lastS&&l&&(l.status==='running'||Date.now()-lastS.at<8000))
-  const busy=!!(l&&l.status==='running'&&!pending)
-  const acts=actsOf(x.t.state).map(([label,body,pri],j)=>{const done=mine.some(s=>s.label===label);return '<button class="act'+(pri&&!done?' primary':'')+'" data-j="'+j+'"'+(l&&!pending?'':' disabled')+'>'+label+(done?'<span class="ok">✓ 보냄</span>':'<small>보내기</small>')+'</button>'}).join('')
-  const banner=pending?'<div class="banner"><span class="dot running"></span><span><b>'+esc(lastS.label||'메시지')+'</b>를 보냈습니다 · '+new Date(lastS.at).toLocaleTimeString()+'<br>세션이 답하는 중입니다. 답이 끝나면 다시 보낼 수 있습니다.</span></div>'
-    :busy?'<div class="banner busy"><span class="dot running"></span><span>연결된 세션이 지금 다른 작업 중입니다. 보내면 하던 일 사이에 끼어들 수 있습니다.</span></div>'
-    :lastS?'<div class="banner"><span class="dot idle"></span><span>마지막으로 보낸 것: <b>'+esc(lastS.label||'메시지')+'</b> · '+new Date(lastS.at).toLocaleTimeString()+' · 세션 답변 끝남</span></div>':''
-  $('pb').innerHTML='<h2 class="pt">'+esc(x.t.text)+'</h2>'
-   +'<div class="kv"><span>상태</span><span class="v">'+ICON[x.t.state]+LABEL[x.t.state]+(x.t.inferred?' (추정)':'')+'</span><span>마일스톤</span><span class="v">'+diamond(x.m)+'M'+esc(x.m.id)+' '+esc(x.m.name)+' · '+pct(x.m)+'%</span>'
-   +(x.m.purpose||x.m.scope?'<span>마일스톤 목적</span><span class="v">'+esc(x.m.purpose||x.m.scope)+'</span>':'')
-   +(cache.paseo?'<span>보낼 곳</span><span class="v"><span class="dot '+(l?esc(l.status):'none')+'"></span>'+(l?esc(l.name):'연결 안 됨')+'</span>':'')+'</div>'
-   +(cache.paseo?(l?'':'<div class="nolink">위쪽 「세션 연결 안 됨」을 눌러 이 골을 작업하는 세션을 고르면 여기서 바로 지시를 보낼 수 있습니다.</div>')
-     +'<div class="sec">빠른 행동</div>'+banner+'<div class="acts">'+acts+'</div>'
-     +'<div class="sec">직접 쓰기</div><textarea class="ta" id="ta" placeholder="이 작업에 대해 세션에 보낼 말"></textarea><div class="sendrow"><span class="hint">⌘↵ 보내기 · 작업 ID와 맥락이 자동으로 붙습니다</span><button class="btn" id="sendb"'+(l&&!pending?'':' disabled')+'>보내기</button></div>'
-     +(mine.length?'<div class="sec">보낸 메시지</div><div class="log">'+mine.map(s=>'<div><time>'+new Date(s.at).toLocaleTimeString()+' → '+esc(s.to)+'</time>'+esc(s.label?s.label:s.text.split('\\n\\n').slice(1).join('\\n\\n'))+'</div>').join('')+'</div>':'')
-    :'<div class="nolink">세션 연결은 Paseo에서 쓸 수 있습니다. 터미널에서는 이 내용을 직접 세션에 입력하세요.</div>')
-  if($('ta')){$('ta').value=draft;$('ta').onkeydown=e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();$('sendb').click()}}}
-  $('pb').querySelectorAll('[data-j]').forEach(el=>el.onclick=()=>{if(el.disabled)return;const a=actsOf(x.t.state)[+el.dataset.j];doSend(msgFor(x,a[1]),false,id,a[0])})
-  if($('sendb'))$('sendb').onclick=()=>{const v=$('ta').value.trim();if(v&&!pending)doSend(msgFor(x,v),true,id,'')}}
-let sending=false
-async function doSend(text,clear,task,label){if(sending)return;sending=true;try{const r=await post('api/send',{text,task,label});if(r.error)return toast('보내지 못했습니다: '+r.error,true);toast(r.to+' 세션에 보냈습니다');if(clear&&$('ta'))$('ta').value='';last='';await tick()}catch(e){toast('보내지 못했습니다',true)}finally{sending=false}}
-function ago(){const el=$('ago');if(!el||!seen)return;const s=Math.max(0,Math.round((Date.now()-seen)/1000));el.textContent='변경 '+(s<60?s+'초 전':s<3600?Math.floor(s/60)+'분 전':s<86400?Math.floor(s/3600)+'시간 전':new Date(seen).toLocaleDateString())}
-function apply(){$('board').classList.toggle('hidden',view!=='board');$('list').classList.toggle('hidden',view!=='list');$('vBoard').classList.toggle('on',view==='board');$('vList').classList.toggle('on',view==='list');$('vDone').classList.toggle('on',open);$('vDone').firstChild.textContent=open?'완료 접기 ':'완료 펼치기 '}
-async function tick(){try{const r=await fetch('api/board',{cache:'no-store'});const t=await r.text();$('live').className='live';$('live').lastChild.textContent='실시간'
-  if(t!==last){last=t;cache=JSON.parse(t);if(cache.error){$('goal').textContent='읽기 실패: '+cache.error}else render(cache)}}
-  catch(e){$('live').className='live off';$('live').lastChild.textContent='연결 끊김 · /playmaker 로 다시 켜기'}}
-const rerender=()=>{apply();cache&&!cache.error&&render(cache)}
-vBoard.onclick=()=>{view='board';rerender()};vList.onclick=()=>{view='list';rerender()};vDone.onclick=()=>{open=!open;rerender()}
-$('px').onclick=closePeek
-$('lkb').onclick=e=>{e.stopPropagation();menuOn=!menuOn;$('menu').classList.toggle('hidden',!menuOn);if(menuOn&&cache)renderMenu(cache)}
-document.addEventListener('click',e=>{if(menuOn&&!$('lk').contains(e.target)){menuOn=false;$('menu').classList.add('hidden')}})
-addEventListener('keydown',e=>{if(e.key==='Escape'){closePeek();return}if(/^(TEXTAREA|INPUT)$/.test(document.activeElement&&document.activeElement.tagName))return;if(e.metaKey||e.ctrlKey||e.altKey)return;if(e.key==='1'){view='board';rerender()}else if(e.key==='2'){view='list';rerender()}else if(e.key==='d'||e.key==='D'){open=!open;rerender()}else if(e.key==='t'||e.key==='T'){cycleTheme()}})
-// 보이지 않는 탭은 묻지 않는다. 그래야 서버가 "아무도 안 봄"을 알고 6시간 뒤 스스로 꺼진다
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()})
-apply();tick();setInterval(()=>{if(!document.hidden)tick()},2000);setInterval(()=>{ago();if(sel&&cache&&!cache.error&&!(document.activeElement&&document.activeElement.id==='ta'))renderPeek()},1000)
-</script></body></html>`
+const PAGE = readFileSync(new URL('./page.html', import.meta.url), 'utf8').replace('__TOKEN__', TOKEN).replace('__BOOT__', BOOT).replace('__DIR__', () => JSON.stringify(DIR).replace(/</g, '\\u003c'))
 
 const json = (res, code, v) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(v)) }
 
 const server = createServer(async (req, res) => {
   lastHit = Date.now()
-  const url = new URL(req.url ?? '/', 'http://x')
   try {
-    if (url.pathname === '/api/health') return json(res, 200, { ok: true, app: 'playmaker', dir: DIR })
+    const url = new URL(req.url ?? '/', 'http://x')
+    if (!local(String(req.headers.host ?? ''))) { res.writeHead(302, { location: `http://127.0.0.1:${port}/` }); return res.end() }
+    if (url.pathname === '/api/health') return json(res, 200, { ok: true, app: 'playmaker', v: VERSION, host: HOST, thread: THREAD, dir: DIR })
     if (url.pathname === '/api/board') {
-      try { return json(res, 200, { ...board(), ...(await linkInfo()), sent }) } catch (e) { return json(res, 200, { error: String(e.message ?? e) }) }
+      try {
+        const b = board()
+        const info = await linkInfo()
+        checkLock(b, agentsCache.list)
+        const now = publicLock()
+        return json(res, 200, { boot: BOOT, ...view(b, now?.picks.map(p => p.id) ?? []), ...info, lock: now, ended, sent })
+      } catch (e) { return json(res, 200, { boot: BOOT, dir: DIR, host: HOST, error: plain(e, '골 기록을 읽지 못했습니다. 저절로 다시 읽어 봅니다.') }) }
     }
-    if (req.method === 'POST' && (url.pathname === '/api/link' || url.pathname === '/api/send')) {
-      if (!allowed(req)) return json(res, 403, { error: 'forbidden' })
-      const b = await body(req)
-      if (url.pathname === '/api/link') { watchClosely(); await agents(); setLink(String(b.agentId ?? ''), b.mode === 'auto' ? 'auto' : b.mode === 'explicit' ? 'explicit' : 'user'); return json(res, 200, await linkInfo()) }
-      const text = String(b.text ?? '').trim()
-      if (!text) return json(res, 400, { error: '빈 메시지' })
-      try { const to = await send(text.slice(0, 4000), String(b.task ?? '').slice(0, 40), String(b.label ?? '').slice(0, 60)); return json(res, 200, { ok: true, to: to.name }) } catch (e) { return json(res, 200, { error: String(e.message ?? e) }) }
+    if (req.method === 'POST' && ['/api/link', '/api/send', '/api/compose', '/api/unlock', '/api/quit'].includes(url.pathname)) {
+      if (!allowed(req)) return json(res, 403, { error: '보드가 새로 켜졌습니다. 이 탭을 새로 고침해 주세요' })
+      const v = await body(req)
+      if (url.pathname === '/api/quit') { json(res, 200, { ok: true }); setTimeout(() => process.exit(0), 50); return }
+      if (url.pathname === '/api/unlock') { if (lock && !lock.sending) release('user'); return json(res, 200, { ok: true }) }
+      if (url.pathname === '/api/link') { watchClosely(); await agents(); setLink(String(v.agentId ?? ''), v.mode === 'auto' ? 'auto' : v.mode === 'explicit' ? 'explicit' : 'user'); return json(res, 200, await linkInfo()) }
+      if (typeof v.text === 'string' && v.text.length > MAX_TEXT) return json(res, 200, { error: `글이 너무 길어 보내지 않았습니다(${v.text.length.toLocaleString()}자). ${MAX_TEXT.toLocaleString()}자까지 보낼 수 있으니 나눠서 보내 주세요.` })
+      try {
+        const order = orderOf(v)
+        if (url.pathname === '/api/send') { const to = await send(order); return json(res, 200, { ok: true, to: to.name }) }
+        const made = compose(board(), order, (await linkInfo()).link?.host ?? (CODEX_ON ? 'codex' : 'claude')) // 보내지 않고 글만: 연결된 대화가 없을 때 복사용
+        return json(res, 200, 'error' in made ? made : { text: made.text })
+      } catch (e) { return json(res, 200, { error: plain(e, '보내지 못했습니다. 잠시 뒤 다시 눌러 주세요.') }) }
     }
     if (url.pathname === '/logo.svg') {
       res.writeHead(200, { 'content-type': 'image/svg+xml', 'cache-control': 'max-age=3600' })
@@ -403,28 +292,28 @@ const server = createServer(async (req, res) => {
     }
     if (url.pathname === '/') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
-      return res.end(PAGE.replace('__TOKEN__', TOKEN))
+      return res.end(PAGE)
     }
     res.writeHead(404); res.end()
   } catch (e) {
-    json(res, 500, { error: String(e?.message ?? e) })
+    json(res, 500, { error: plain(e, '요청을 처리하지 못했습니다.') })
   }
 })
 
-function listen(p, tries) {
-  server.once('error', e => {
-    if (e.code === 'EADDRINUSE' && tries > 0) return listen(p + 1, tries - 1)
-    console.error(String(e)); process.exit(1)
-  })
-  server.listen(p, '127.0.0.1', () => {
-    port = p
-    const u = `http://127.0.0.1:${p}/`
-    if (args['port-file']) {
-      writeFileSync(`${args['port-file']}.token`, TOKEN, { mode: 0o600 })
-      writeFileSync(args['port-file'], u)
-    }
-    console.log(`PLAYMAKER_URL ${u} dir=${DIR}`)
-  })
-}
-listen(FIRST, 20)
+// 쓰이고 있는 포트면 다음 번호로, 스무 번 다 차 있으면 아무 빈 포트로 연다. 주소는 실제로 열린 뒤 한 번만 알린다
+let tries = 20
+server.on('error', e => {
+  if (e.code === 'EADDRINUSE' && tries >= 0) return server.listen(tries-- > 0 ? ++port : 0, '127.0.0.1')
+  console.error(String(e)); process.exit(1)
+})
+server.on('listening', () => {
+  port = server.address().port
+  const u = `http://127.0.0.1:${port}/`
+  if (args['port-file']) {
+    writeFileSync(`${args['port-file']}.token`, TOKEN, { mode: 0o600 })
+    writeFileSync(args['port-file'], u)
+  }
+  console.log(`PLAYMAKER_URL ${u} dir=${DIR}`)
+})
+server.listen(port, '127.0.0.1')
 setInterval(() => { if (Date.now() - lastHit > IDLE_MS) process.exit(0) }, 60_000).unref()

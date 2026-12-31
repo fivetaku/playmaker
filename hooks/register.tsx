@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
-import type { Board, Loop, Milestone, Task, TaskState } from '../types'
-import { ACCEPTANCE_WARN, about, acceptanceLine, actionMessage, actionsFor, blockedGate, boardNote, counts, loopGate, loopInfo, loopLine, parseAcceptance, parseBoard, parseLoop, summaryLine, summaryText, taskId } from './parse'
+import type { Ask, Board, Check, Loop, Milestone, Pending, Task, TaskState } from '../types'
+import { about, acceptanceLine, actionsFor, askNo, commonCaution, compose, counts, dayText, farLine, handled, loopFor, loopInfo, looks, musts, normalize, noteLine, notes, nudge, openAsks, readBoard, records, restLine, steps, summaryLine, summaryText, taskId, warnings, whyConfirm, youLine } from './parse'
+import type { Order, Step } from './parse'
 
 const PANE = 'playmaker'
 const TITLE = '골 진행'
@@ -9,43 +10,105 @@ const SKIP = new Set(['node_modules', '.git', '.next', 'dist', 'build', '.venv',
 const MAX_DIRS = 150 // 세션 시작 지연 방지: 탐색 폴더 수 상한
 const ACTIVE_MS = 7 * 24 * 3600 * 1000
 const POLL_MS = 3000
-const WIDE = 72 // 이 폭 이상이면 상태 3열, 미만이면 세로 쌓기
+const STALE_MS = 10 * 60_000 // 기록이 이만큼 그대로이고 이 세션도 쉬고 있으면 멈춰 있을 수 있다고 알린다
+const LOOSE_MS = 60_000 // 돌고 있는 턴에 끼워 넣은 질문은 답이 끝난 때를 알 수 없어 1분 뒤 잠금만 푼다
+const WIDE = 72 // 작업판: 이 폭 이상이면 상태 3열, 미만이면 세로 쌓기
+const WIDE_GLANCE = 100 // 한눈에: 이 폭 이상이면 단계 길을 오른쪽에 둔다
 const CAP = 10 // 열 하나에 보여 줄 카드 수
 
-const board = atom({ plugin: 'playmaker', key: 'board' } as const, null as Board | null)
+const board = atom({ plugin: 'playmaker', key: 'board' } as const, null as Board | null, { shape: 'board-5' })
+const screen = atom({ plugin: 'playmaker', key: 'screen' } as const, 'glance' as 'glance' | 'work')
 const view = atom({ plugin: 'playmaker', key: 'view' } as const, 'state' as 'state' | 'milestone')
-const webUrl = atom({ plugin: 'playmaker', key: 'webUrl' } as const, null as string | null)
+const webUrl = atom({ plugin: 'playmaker', key: 'webUrl' } as const, null as { dir: string; url: string } | null)
 const expandDone = atom({ plugin: 'playmaker', key: 'expandDone' } as const, false)
-const pending = atom({ plugin: 'playmaker', key: 'pending' } as const, null as { task: string; label: string; at: number; started: boolean } | null)
+// 카드를 누르면 그 카드 아래에 행동 버튼 줄이 펼쳐진다(대화상자 없음). on은 펼칠 때의 작업 글
+const selected = atom({ plugin: 'playmaker', key: 'selected' } as const, null as { key: string; on: string; compose: boolean } | null)
+// 한눈에: 부탁마다 고른 답, 보내기 전 확인 중인지, 펼친 단계
+const picks = atom({ plugin: 'playmaker', key: 'picks' } as const, {} as Record<string, string>)
+const care = atom({ plugin: 'playmaker', key: 'care' } as const, false)
+const unfolded = atom({ plugin: 'playmaker', key: 'unfolded' } as const, null as number | null)
+// 보낸 글. 그 글로 시작한 턴이 끝날 때까지 새로 보내지 않는다(반대 지시가 연달아 들어가는 것 방지)
+const pending = atom({ plugin: 'playmaker', key: 'pending' } as const, null as Pending | null, { shape: 'pending-4' })
+const working = atom({ plugin: 'playmaker', key: 'working' } as const, false) // 이 세션이 지금 일하는 중인가
 
-async function release($: any) {
-  try { const p = await read($, pending); if (p?.started) await update($, pending, () => null) } catch { /* 잠금 표시만 영향 */ }
-}
+let running: string | null = null // 지금 도는 본 대화 턴
+const squash = (s: string) => s.replace(/\s+/g, ' ').trim()
 
-// 카드를 누르면 그 카드 아래에 행동 버튼 줄이 펼쳐진다(대화상자 없음). 고른 지시를 이 세션에 넣고,
-// 그 턴이 끝날 때까지 다른 카드 행동은 잠근다(반대 지시가 연달아 들어가는 것 방지)
-const selected = atom({ plugin: 'playmaker', key: 'selected' } as const, null as { key: string; compose: boolean } | null)
+// 골마다 부탁 번호가 Q1부터라 폴더를 함께 적는다. 질문 글이 바뀌면 다른 부탁으로 보고 골라 둔 답을 버린다
+const askKey = (b: Board, a: Ask) => `${b.dir}#${a.id}#${a.text}`
+type Pick = { a: Ask; label: string; why: string }
+// 지금 고른 답. 그사이 풀렸거나 답이 바뀐 부탁은 빠진다
+const chosen = (b: Board, p: Record<string, string>): Pick[] => openAsks(b).flatMap(a => {
+  const label = p[askKey(b, a)]
+  return label !== undefined && a.answers.some(x => x.label === label) ? [{ a, label, why: whyConfirm(a, label) }] : []
+})
 
-async function sendTask($: any, ms: Milestone, task: Task, i: number, label: string, body: string) {
-  const id = taskId(ms, task, i)
+// 사람이 누른 것을 이 세션에 보낸다. 글은 웹 보드와 같은 함수(compose)로 만든다.
+// 보내기 직전에 기록을 다시 읽는다. 화면에 보이던 것과 달라졌으면 compose가 거절한다
+async function sendOrder($: any, order: Order | ((b: Board) => Order), said: Record<string, string> = {}): Promise<boolean> {
+  const shown = await read($, board)
+  if (!shown) return false
+  const b = await refresh($, shown.dir).catch(() => shown)
   const busy = await read($, pending)
-  if (busy) { $.ui.toast(`${busy.task} ${busy.label} — 세션이 답하는 중입니다`); return }
-  if (!body.trim()) return
-  await update($, pending, () => ({ task: id, label, at: Date.now(), started: false }))
+  if (busy) { $.ui.toast(`먼저 보낸 글(「${busy.label}」)의 답을 기다리는 중입니다`); return false }
+  const made = compose(b, typeof order === 'function' ? order(b) : order, 'claude')
+  if ('error' in made) { $.ui.toast(made.error); return false }
+  // 골이 도는 동안에는 묻는 글을 돌고 있는 턴에 끼워 넣는다. 기다리면 골이 끝난 뒤에야 답이 온다.
+  // 부탁의 답과 "아직 필요한지"는 골을 다시 시작하게 하므로 자기 턴으로 보낸다
+  const loose = !!running && !made.about.length
+  const card = await read($, selected)
+  await update($, pending, () => ({ dir: b.dir, label: made.label, task: made.task, text: made.text, asks: made.asks, about: made.about, picks: said, at: Date.now(), turnId: loose ? running : null, queued: !loose && !!running, loose }))
   await update($, selected, () => null)
+  await update($, care, () => false)
   try {
-    await $.prompt.submit({ text: actionMessage(ms, task, i, body.trim()), asUser: true })
+    const r: any = loose ? await $.prompt.submit({ text: made.text, asUser: true, wait: false }) : await submitAsPerson($, made.text, made.label)
+    if (r?.drop) throw new Error(r.drop)
+    return true
   } catch {
     await update($, pending, () => null)
-    $.ui.toast('지시를 보내지 못했습니다')
+    await update($, selected, () => card)
+    $.ui.toast('보내지 못했습니다. 다시 눌러 보시고, 그래도 안 되면 이 대화에 직접 적어 주세요')
+    return false
   }
 }
 
-async function taskAt($: any, mid: string, i: number): Promise<{ ms: Milestone; task: Task; loop: boolean; blocked: boolean } | null> {
+// consent: 이 글이 사람이 이 화면에서 누른 결과임을 남긴다(돈이 들거나 밖으로 나가는 답이 사람의 승인으로 쳐지게).
+// consent를 모르는 옛 판이 거절했을 때만 빼고 다시 보낸다. 다른 까닭의 실패까지 다시 보내면 같은 답이 두 번 간다
+async function submitAsPerson($: any, text: string, said: string) {
+  try { return await $.prompt.submit({ text, asUser: true, consent: `플레이메이커에서 누름: ${said}` }) } catch (e: any) {
+    if (!/consent/i.test(String(e?.message ?? e))) throw e
+    return $.prompt.submit({ text, asUser: true })
+  }
+}
+
+async function finish($: any, turnId: string) {
+  try {
+    if (running === turnId) { running = null; await update($, working, () => false) }
+    if ((await read($, pending))?.turnId === turnId) await update($, pending, () => null)
+  } catch { /* 잠금 표시만 영향 */ }
+}
+
+async function sendAnswers($: any) {
   const b = await read($, board)
-  const ms = b?.milestones.find(x => x.id === mid)
-  const task = ms?.tasks[i]
-  return ms && task ? { ms, task, loop: !!b?.loop, blocked: b?.blocked !== undefined } : null
+  if (!b) return
+  const got = chosen(b, await read($, picks))
+  const said = Object.fromEntries(got.map(x => [askKey(b, x.a), x.label]))
+  // 보내는 답은 먼저 비운다. submit은 그 글의 차례가 와야 돌아오므로, 기다렸다 비우면 그사이 다른 답을 보낼 때 같은 답이 또 간다
+  await update($, picks, p => Object.fromEntries(Object.entries(p).filter(([k]) => !(k in said))))
+  const ok = await sendOrder($, { kind: 'answer', picks: got.map(x => ({ n: b.asks.indexOf(x.a), id: x.a.id, label: x.label, on: x.a.text })) }, said)
+  if (!ok) await update($, picks, p => ({ ...said, ...p }))
+}
+
+// 카드를 가리키는 이름: 작업 번호. 번호가 없거나 같은 번호가 앞에 또 있으면 순서로 가리킨다
+const refOf = (m: Milestone, i: number): string => { const id = m.tasks[i]?.id; return id && m.tasks.findIndex(t => t.id === id) === i ? id : `#${i}` }
+
+// 펼쳐 둔 카드의 작업에 대해 보낸다. 위에 새 작업이 끼어들어도 다른 작업으로 가지 않는다.
+// 순서로 가리킨 카드는 펼칠 때와 글이 같은지도 본다
+async function sendTask($: any, ms: string, ref: string, more: { act?: number; text?: string }): Promise<boolean> {
+  const byOrder = ref.startsWith('#')
+  const card = await read($, selected)
+  const words = byOrder && card?.key === `${ms}:${ref}` ? { on: card.on } : {}
+  return sendOrder($, b => ({ kind: 'task', ms, i: byOrder ? Number(ref.slice(1)) : b.milestones.find(x => x.id === ms)?.tasks.findIndex(t => t.id === ref) ?? -1, ...words, ...more }))
 }
 
 // PLAYMAKER_AUTO_OPEN=0이면 세션 시작 때 보드를 자동으로 열지 않는다(/playmaker로는 그대로 열린다). 기본은 켜짐
@@ -93,60 +156,56 @@ async function findGoalDir($: any, base: string): Promise<string | null> {
   return found[0]?.dir ?? null
 }
 
-// insane-loop 저널: 골 폴더 → 위로 2단계까지에서 처음 찾은 LOOP.md
-async function loopPath($: any, dir: string): Promise<string | null> {
+// insane-loop 저널 후보: 골 폴더 → 위로 2단계
+function loopDirs(dir: string): string[] {
   const up = (d: string) => d.replace(/\/[^/]+\/?$/, '') || '/'
-  for (const d of [...new Set([dir, up(dir), up(up(dir))])]) {
-    const p = `${d === '/' ? '' : d}/LOOP.md`
-    try { if (await $.fs.exists(p)) return p } catch { /* 다음 후보 */ }
+  return [...new Set([dir, up(dir), up(up(dir))])]
+}
+const inDir = (d: string, name: string) => `${d === '/' ? '' : d}/${name}`
+
+// 이 골의 저널만. 못 읽거나 형식이 깨졌으면 null: 루프 표시만 빠지고 보드는 그대로
+async function loadLoop($: any, dir: string): Promise<Loop | null> {
+  for (const d of loopDirs(dir)) {
+    const text = await readText($, inDir(d, 'LOOP.md'))
+    const l = text === undefined ? null : loopFor(text, d, dir)
+    if (l) return l
   }
   return null
 }
 
-// 못 읽거나 형식이 깨졌으면 null: 루프 표시만 빠지고 보드는 그대로
-async function loadLoop($: any, dir: string): Promise<Loop | null> {
-  try {
-    const p = await loopPath($, dir)
-    return p ? parseLoop(await $.fs.read(p)) : null
-  } catch {
-    return null
-  }
+async function readText($: any, path: string): Promise<string | undefined> {
+  try { return (await $.fs.exists(path)) ? await $.fs.read(path) : undefined } catch { return undefined }
 }
 
+// 읽는 파일들의 바뀐 시각과 크기. 하나라도 달라지면 다시 읽는다
 async function stamp($: any, dir: string): Promise<string> {
-  const a = await $.fs.stat(`${dir}/PLAN.md`)
-  const b = await $.fs.stat(`${dir}/PROGRESS.md`)
-  let l = ''
-  try { const p = await loopPath($, dir); if (p) { const s = await $.fs.stat(p); l = `|${p}:${s.mtimeMs}:${s.size}` } } catch { /* LOOP.md 변화만 늦게 잡힘 */ }
-  let ac = ''
-  try { if (await $.fs.exists(`${dir}/acceptance.json`)) { const s = await $.fs.stat(`${dir}/acceptance.json`); ac = `|ac:${s.mtimeMs}:${s.size}` } } catch { /* acceptance.json 변화만 늦게 잡힘 */ }
-  return `${a.mtimeMs}:${a.size}|${b.mtimeMs}:${b.size}${l}${ac}`
-}
-
-// PLAN.md 옆 acceptance.json. 없으면 아무것도 안 붙이고, 못 읽는 형식이면 경고 표시만 붙인다
-async function loadAcceptance($: any, dir: string): Promise<Pick<Board, 'acceptance' | 'acceptanceInvalid'>> {
-  try {
-    if (!(await $.fs.exists(`${dir}/acceptance.json`))) return {}
-    const a = parseAcceptance(await $.fs.read(`${dir}/acceptance.json`))
-    return a ? { acceptance: a } : { acceptanceInvalid: true }
-  } catch {
-    return {}
+  const files = [...['PLAN.md', 'PROGRESS.md', 'VALIDATION.md', 'acceptance.json', 'goal-command.md'].map(x => inDir(dir, x)), ...loopDirs(dir).map(d => inDir(d, 'LOOP.md'))]
+  const one = async (p: string) => {
+    try { if (!(await $.fs.exists(p))) return ''; const s = await $.fs.stat(p); return `${s.mtimeMs}:${s.size}` } catch { return '' }
   }
+  return (await Promise.all(files.map(one))).join('|')
 }
 
 async function refresh($: any, dir: string, show?: boolean): Promise<Board> {
   const plan = await $.fs.read(`${dir}/PLAN.md`)
   const progress = await $.fs.read(`${dir}/PROGRESS.md`)
   const now = await $.clock.now()
-  const parsed = parseBoard(dir, plan, progress, now)
-  const loop = await loadLoop($, dir)
-  if (loop) parsed.loop = loop
-  Object.assign(parsed, await loadAcceptance($, dir))
-  const age = Math.max(0, now - (await touchedAt($, dir)))
+  const [validation, acceptance, goalCommand, loop] = await Promise.all([readText($, `${dir}/VALIDATION.md`), readText($, `${dir}/acceptance.json`), readText($, `${dir}/goal-command.md`), loadLoop($, dir)])
+  const parsed = readBoard(dir, { plan, progress, validation, acceptance, goalCommand, loop })
+  const touched = await touchedAt($, dir)
+  const age = Math.max(0, now - touched)
   const active = !parsed.allDone && age < ACTIVE_MS
   const prev = await read($, board)
-  const next = { ...parsed, active, show: show ?? (prev?.dir === dir ? prev.show : active) }
+  const next = { ...parsed, active, touched, stale: age > STALE_MS, show: show ?? (prev?.dir === dir ? prev.show : active) }
   await update($, board, () => next)
+  if (prev && prev.dir !== dir) { // 다른 골로 옮겼으면 앞 골에서 펼쳐 둔 것은 접는다
+    await update($, selected, () => null)
+    await update($, care, () => false)
+    await update($, unfolded, () => null)
+  }
+  // 보낸 부탁을 받은 쪽이 다뤘으면 턴이 이어지고 있어도(골이 다시 돌아도) 남은 부탁에 답할 수 있게 한다
+  const p = await read($, pending)
+  if (p?.dir === dir && handled(next, p.about)) await update($, pending, () => null)
   return next
 }
 
@@ -154,10 +213,18 @@ async function locate($: any, arg: string): Promise<string | null> {
   const cwd = await $.session.cwd()
   const want = arg.trim()
   if (want) {
-    const dir = want.startsWith('/') ? want : `${cwd}/${want}`
+    // `goal/`, `./goal`처럼 적어도 같은 폴더는 같은 경로로 부른다. 다르게 부르면 떠 있는 웹 보드도 위 폴더의 LOOP.md도 알아보지 못한다
+    const path = want.startsWith('/') ? want : `${cwd}/${want}`
+    const dir = path.startsWith('/') ? normalize(path) : path.replace(/[\\/]+$/, '')
     return (await isGoalDir($, dir)) ? dir : null
   }
   return findGoalDir($, cwd)
+}
+
+// 방금 돈 /goal이 이 폴더의 goal-command.md에 적힌 것인가
+async function runsGoalOf($: any, dir: string, args: string): Promise<boolean> {
+  const line = (await readText($, `${dir}/goal-command.md`))?.match(/^\s*\/goal\s+(\S.*)$/m)?.[1]
+  return !!line && squash(args).startsWith(squash(line).slice(0, 200))
 }
 
 // 폴더 경로 → 짧은 키 (서버 주소 파일 이름용)
@@ -177,7 +244,7 @@ async function startWeb($: any, dir: string, mode: 'auto' | 'explicit' = 'explic
   const paseo = [await or($.env.get('PASEO_AGENT_ID')), await or($.env.get('PASEO_CLI')), await or($.env.get('PASEO_AGENT_CWD'))]
   const r = await $.process.run(['sh', `${root}/web/start.sh`, dir, root, keyOf(dir), ...paseo, mode], { timeoutMs: 15000 })
   const m = r.stdout.match(/^URL (\S+) (reused|started)/m)
-  if (m) await update($, webUrl, () => m[1])
+  if (m) await update($, webUrl, () => ({ dir, url: m[1] }))
   return m ? { url: m[1], reused: m[2] === 'reused' } : { error: (r.stdout + r.stderr).trim().slice(0, 800) }
 }
 
@@ -192,7 +259,7 @@ async function openPaseoTab($: any, url: string): Promise<'opened' | 'moved' | '
     const text = listed.content.map((c: any) => (c.type === 'text' ? c.text : '')).join('')
     const tabs: any[] = (() => { try { return JSON.parse(text).result?.tabs ?? [] } catch { return [] } })()
     if (tabs.some(t => t.url === url)) return 'exists'
-    const old = tabs.find(t => t.title === 'playmaker')
+    const old = tabs.find(t => /(?:^|[·—] )playmaker$/.test(t.title ?? '') && /^http:\/\/127\.0\.0\.1:\d+\//.test(t.url ?? ''))
     if (old) {
       const r = await $.mcp.call('paseo', 'browser_navigate', { browserId: old.browserId, url })
       return r.isError ? 'failed' : 'moved'
@@ -224,7 +291,7 @@ async function webText($: any, dir: string, paseo: boolean, mode: 'auto' | 'expl
   return [
     `**playmaker 웹 보기${w.reused ? ' (이미 켜져 있음)' : ''}**`,
     `[${w.url}](${w.url}) — ${where}`,
-    'PLAN.md·PROGRESS.md가 바뀌면 2초 안에 다시 그립니다. 6시간 동안 아무도 보지 않으면 서버는 저절로 꺼집니다.',
+    '골 기록이 바뀌면 2초 안에 다시 그립니다. 6시간 동안 아무도 보지 않으면 서버는 저절로 꺼집니다.',
   ].join('\n\n')
 }
 
@@ -233,11 +300,318 @@ const noop = () => {}
 const ICON: Record<TaskState, string> = { todo: '·', doing: '▶', done: '✓', waiting: '⏸' }
 const COLOR: Partial<Record<TaskState, string>> = { doing: 'yellow', done: 'green', waiting: 'magenta' }
 
-type Card = { key: string; ms: Milestone; task: Task }
+type Card = { ms: Milestone; task: Task; i: number }
 
 function cardsOf(b: Board, states: TaskState[]): Card[] {
-  return b.milestones.flatMap(ms =>
-    ms.tasks.map((task, i) => ({ key: `${ms.id}-${task.id ?? i}`, ms, task })).filter(c => states.includes(c.task.state)),
+  return b.milestones.flatMap(ms => ms.tasks.map((task, i) => ({ ms, task, i })).filter(c => states.includes(c.task.state)))
+}
+
+// 한눈에 화면의 버튼. 자기 것이면 true
+async function glancePress($: any, el: string): Promise<boolean> {
+  const b = await read($, board)
+  if (!b) return false
+  const pick = el.match(/^p:(\d+):(\d+)$/)
+  if (pick) {
+    const a = b.asks[Number(pick[1])]
+    const label = a?.answers[Number(pick[2])]?.label
+    if (a?.open && label && !(await read($, pending))) {
+      const k = askKey(b, a)
+      await update($, picks, p => { const { [k]: was, ...rest } = p; return was === label ? rest : { ...rest, [k]: label } })
+      await update($, care, () => false)
+    }
+    return true
+  }
+  if (el === 'send') {
+    const p = await read($, picks)
+    if (chosen(b, p).some(x => x.why)) { await update($, care, () => true); void $.ui.focus({ requestId: PANE, key: 'back' }).catch(noop) } else await sendAnswers($)
+    return true
+  }
+  if (el === 'go') { await sendAnswers($); return true }
+  if (el === 'back') {
+    await update($, care, () => false)
+    const got = chosen(b, await read($, picks))[0]
+    if (got) void $.ui.focus({ requestId: PANE, key: `p:${b.asks.indexOf(got.a)}:${got.a.answers.findIndex(x => x.label === got.label)}` }).catch(noop)
+    return true
+  }
+  if (el === 'free') { await update($, pending, () => null); return true }
+  if (el === 'still') { await sendOrder($, { kind: 'still' }); return true }
+  if (el === 'explain') { await sendOrder($, { kind: 'explain' }); return true }
+  const about = el.match(/^(still|explain|look|s):(\d+)$/)
+  if (!about) return false
+  const n = Number(about[2])
+  if (about[1] === 's') await update($, unfolded, was => (was === n ? null : n))
+  else if (about[1] === 'look') await sendOrder($, { kind: 'look', i: n, on: b.checks[n]?.text ?? '' })
+  else await sendOrder($, { kind: about[1] as 'still' | 'explain', n, id: b.asks[n]?.id })
+  return true
+}
+
+const STEP: Record<Step['state'], { icon: string; color?: string }> = {
+  done: { icon: '✓', color: 'green' }, mine: { icon: '●', color: 'magenta' }, sent: { icon: '▶', color: 'cyan' }, stopped: { icon: '⏸', color: 'yellow' }, now: { icon: '▶', color: 'yellow' }, next: { icon: '·' },
+}
+
+// 한눈에: 내 차례 → 확인이 필요한 기록 → 직접 볼 확인 → 지금 단계 → 어디까지 왔나. 웹 보드와 같은 순서다
+async function glancePane($: any, ui: any, b: Board, sent: Pending | null, cols: number) {
+  const { Box, Text, Button } = ui
+  const p = await read($, picks)
+  const asking = await read($, care)
+  const openStep = await read($, unfolded)
+  const asks = openAsks(b)
+  const rec = records(b)
+  const must = musts(b)
+  const see = looks(b)
+  const lock = !!sent
+  const told = sent?.dir === b.dir ? sent.asks : [] // 이 골에 답을 보낸 부탁
+  const answering = told.length > 0
+  const row = (key: string, ...kids: any[]) => <Box key={key} flexDirection="row" flexWrap="wrap" columnGap={1}>{kids}</Box>
+
+  const askCard = (a: Ask) => {
+    const n = b.asks.indexOf(a)
+    const same = commonCaution(a)
+    const mine = answering ? sent!.picks[askKey(b, a)] : p[askKey(b, a)]
+    return (
+      <Box key={`ask-${n}`} flexDirection="column" borderStyle="round" borderColor={answering ? 'gray' : 'magenta'} paddingX={1} marginBottom={1}>
+        <Text key="q" bold>{askNo(b, a)}{a.text}</Text>
+        {a.why ? <Text key="why">{a.why}</Text> : null}
+        {a.how ? <Text key="how">방법: {a.how}</Text> : null}
+        {same ? <Text key="same" color="yellow">주의: {same}</Text> : null}
+        {a.answers.map((x, j) => (
+          <Box key={`an-${j}`} flexDirection="column" marginTop={j === 0 ? 1 : 0}>
+            {lock
+              ? <Text bold={mine === x.label} dimColor={mine !== x.label} color={mine === x.label ? 'cyan' : undefined}>{mine === x.label ? '● ' : '○ '}{x.label}{x.effect ? `: ${x.effect}` : ''}</Text>
+              : <Button key={`p:${n}:${j}`} plain onPress={noop}><Text bold={mine === x.label} color={mine === x.label ? 'cyan' : undefined}>{mine === x.label ? '● ' : '○ '}{x.label}</Text>{x.effect ? <Text dimColor>: {x.effect}</Text> : ''}</Button>}
+            {x.caution && !same ? <Text color="yellow">{'  '}{x.caution}</Text> : null}
+          </Box>
+        ))}
+        {a.answers.length ? null : <Text key="none">고를 수 있는 답이 적혀 있지 않습니다. 이 대화에 직접 답해 주세요.</Text>}
+        <Box key="foot" flexDirection="row" flexWrap="wrap" columnGap={2} marginTop={1}>
+          {dayText(a.date) ? <Text key="day" dimColor>{dayText(a.date)}에 물었습니다</Text> : null}
+          {lock ? null : <Button key={`still:${n}`} plain dimColor label="아직 필요한지 확인해 줘" onPress={noop} />}
+          {lock ? null : <Button key={`explain:${n}`} plain dimColor label="쉽게 설명해 줘" onPress={noop} />}
+        </Box>
+      </Box>
+    )
+  }
+  const got = chosen(b, p)
+  const rest = asks.length - got.length
+  const bar = answering
+    ? sent!.queued && !sent!.turnId
+      ? <Box key="sentbar" flexDirection="column"><Text color="cyan">보낸 답은 AI가 하던 일을 마치면 전달됩니다. 풀린 부탁은 여기서 사라집니다.</Text><Button key="free" plain dimColor label="기다리지 않고 다시 고르기 (먼저 보낸 답도 그대로 전달됩니다)" onPress={noop} /></Box>
+      : <Box key="sentbar" flexDirection="column"><Text color="cyan">보낸 답을 확인하는 중입니다. 풀린 부탁은 여기서 사라집니다.</Text><Button key="free" plain dimColor label="기다리지 않고 다시 고르기" onPress={noop} /></Box>
+    : asking && got.length
+      ? (
+        <Box key="care" flexDirection="column" borderStyle="round" borderColor="yellow" paddingX={1}>
+          <Text bold>보내기 전에 한 번만 더 봐 주세요</Text>
+          {got.map(x => (
+            <Box key={`c-${askKey(b, x.a)}`} flexDirection="column">
+              <Text>· {askNo(b, x.a)}{x.a.text} <Text bold>{x.label}</Text></Text>
+              {x.why ? <Text color="yellow">{'  '}{x.why}</Text> : null}
+            </Box>
+          ))}
+          {row('carebar', <Button key="go" label={`고른 답 ${got.length}개 보내기`} variant="primary" onPress={noop} />, <Button key="back" label="다시 고르기" onPress={noop} />)}
+        </Box>
+      )
+      : lock ? null
+        : got.length
+          ? row('sendbar', <Button key="send" label={`고른 답 ${got.length}개 보내기`} variant="primary" onPress={noop} />, <Text key="rest" dimColor>{rest ? `${rest}개는 답하지 않은 채로 남습니다. ` : ''}이 대화로 보냅니다.</Text>)
+          : <Text key="hint" dimColor>답을 누르면 골라집니다. 여러 개를 골라 한 번에 보낼 수 있습니다.</Text>
+
+  const way = steps(b, told)
+  const nowSteps = way.filter(s => s.state === 'now')
+  const nextStep = way.find(s => s.state === 'next')
+  const push = (await read($, working)) ? '' : nudge(b, !!b.stale)
+  const nowCard = (s: Step) => {
+    const doing = s.tasks.find(t => t.state === 'doing' && !t.inferred)
+    return (
+      <Box key={`now-${s.n}`} flexDirection="column" marginBottom={1}>
+        <Text bold>{s.name}</Text>
+        {s.about ? <Text>{s.about}</Text> : null}
+        {s.tasks.length ? <Text dimColor>이 단계의 일 {s.tasks.length}개 중 {s.done}개를 끝냈습니다.{doing ? ` 지금: ${doing.text}` : ''}</Text> : null}
+      </Box>
+    )
+  }
+  // 사람이 눈으로 볼 것들. 어떻게 보면 되는지 물을 수 있다
+  const lookList = (key: string, title: string, all: Check[], end: string, gap: boolean) => (
+    <Box key={key} flexDirection="column" marginTop={gap ? 1 : 0}>
+      <Text bold>{title}</Text>
+      {all.map(c => (
+        <Box key={`see-${b.checks.indexOf(c)}`} flexDirection="column" marginTop={1}>
+          <Text>{c.text}</Text>
+          {lock ? null : <Button key={`look:${b.checks.indexOf(c)}`} plain dimColor label="어떻게 보면 되는지 알려 줘" onPress={noop} />}
+        </Box>
+      ))}
+      <Text key="end" dimColor>{end}</Text>
+    </Box>
+  )
+  const main = (
+    <Box key="main" flexDirection="column" width={cols >= WIDE_GLANCE ? '58%' : '100%'} paddingRight={cols >= WIDE_GLANCE ? 2 : 0}>
+      {asks.length ? <Text key="h-mine" bold color={answering ? undefined : 'magenta'}>{answering ? `보낸 답 ${told.length} · 확인하는 중${asks.length > told.length ? ` / 남은 부탁 ${asks.length - told.length}` : ''}` : `내 차례 ${asks.length}`}</Text> : null}
+      {asks.map(askCard)}
+      {asks.length ? bar : null}
+      {rec.length ? (
+        <Box key="rec" flexDirection="column" marginTop={asks.length ? 1 : 0}>
+          <Text bold>확인이 필요한 기록 {rec.length}</Text>
+          <Text>AI가 작업하며 남긴 글입니다. 답하실 것이 있는지는 이 글만 보고 알 수 없습니다.</Text>
+          {lock ? null : row('recbar', <Button key="still" label="확인해서 쉽게 알려 줘" variant={asks.length ? undefined : 'primary'} onPress={noop} />)}
+          {rec.slice(0, 5).map((r, i) => <Text key={`r-${i}`} dimColor wrap="truncate-end">· {r}</Text>)}
+          {rec.length > 5 ? <Text key="r-more" dimColor>외 {rec.length - 5}건</Text> : null}
+        </Box>
+      ) : null}
+      {must.length ? lookList('must', `직접 보셔야 끝나는 확인 ${must.length}`, must, '보신 결과를 이 대화에 적어 주시면 표시하고 마무리합니다.', asks.length + rec.length > 0) : null}
+      {asks.length || rec.length || must.length ? null : see.length ? lookList('see', `직접 봐 주시면 좋은 것 ${see.length}`, see, '보시고 이상한 점이 있으면 이 대화에 적어 주세요.', false) : (
+        <Box key="now" flexDirection="column">
+          <Text bold>{nowSteps.length ? '지금 단계' : nextStep ? '다음 단계' : b.allDone ? '다 끝났습니다' : '지금'}</Text>
+          {(nowSteps.length ? nowSteps : nextStep ? [nextStep] : []).map(nowCard)}
+          {nowSteps.length || nextStep ? null : <Text key="rest">{restLine(b)}</Text>}
+          {acceptanceLine(b) && !nowSteps.length && !nextStep ? <Text key="ac" dimColor>{acceptanceLine(b)}</Text> : null}
+          {push ? <Text key="push" color="yellow">{push}</Text> : null}
+          {nowSteps.length && !lock ? <Button key="explain" plain dimColor label="쉽게 설명해 줘" onPress={noop} /> : null}
+        </Box>
+      )}
+    </Box>
+  )
+  const path = (
+    <Box key="way" flexDirection="column" width={cols >= WIDE_GLANCE ? '42%' : '100%'} marginTop={cols >= WIDE_GLANCE ? 0 : 1}>
+      <Text bold>어디까지 왔나</Text>
+      {way.map(s => {
+        const st = STEP[s.state]
+        return (
+          <Box key={`st-${s.n}`} flexDirection="column">
+            <Button key={`s:${s.n}`} plain onPress={noop}><Text color={st.color} dimColor={s.state === 'next'}>{st.icon} {s.n}. {s.name}</Text>{s.tag ? <Text color={st.color}> ({s.tag})</Text> : ''}</Button>
+            {openStep === s.n ? (
+              <Box key="in" flexDirection="column" paddingLeft={3}>
+                {s.about ? <Text key="ab">{s.about}</Text> : null}
+                {s.tasks.map((t, i) => <Text key={`tk-${i}`} dimColor>{ICON[t.state]} {t.text}</Text>)}
+              </Box>
+            ) : null}
+          </Box>
+        )
+      })}
+      {b.goal ? <Text key="goal" dimColor>⚑ {b.allDone ? '이제 이렇게 됩니다' : '다 되면'}: {b.goal}</Text> : null}
+    </Box>
+  )
+  return cols >= WIDE_GLANCE ? <Box key="glance" flexDirection="row">{main}{path}</Box> : <Box key="glance" flexDirection="column">{main}{path}</Box>
+}
+
+// 작업판: 상태별 3열 또는 마일스톤별 체크리스트
+async function workPane($: any, ui: any, b: Board, sent: Pending | null, cols: number) {
+  const { Box, Text, Button, Input, Link } = ui
+  const mode = await read($, view)
+  const open = await read($, expandDone)
+  const sel = await read($, selected)
+  const link = await read($, webUrl)
+  const web = link?.dir === b.dir ? link.url : null
+  const wide = cols >= WIDE
+  const asks = openAsks(b)
+  const told = sent?.dir === b.dir ? sent.asks : []
+  const isOpen = (ms: Milestone, i: number) => sel?.key === `${ms.id}:${refOf(ms, i)}` && (!!ms.tasks[i]?.id || sel.on === ms.tasks[i]?.text)
+  // 펼친 카드 아래 행동 줄
+  const actionRow = (ms: Milestone, t: Task, i: number) => {
+    if (!sel || !isOpen(ms, i)) return null
+    if (sent) return <Text key="ar" color="cyan" wrap="truncate-end">{`   ↗ 먼저 보낸 글(「${sent.label}」)의 답이 끝나면 보낼 수 있습니다`}</Text>
+    const at = `${ms.id}:${refOf(ms, i)}`
+    const mine = asks.find(a => a.taskId && a.taskId === taskId(ms, t, i))
+    return (
+      <Box key="ar" flexDirection="column" paddingLeft={3} marginBottom={1}>
+        {mine ? <Text key="mine" color="magenta">이 작업은 내 답을 기다립니다. 한눈에 화면에서 답해 주세요: {mine.text}</Text> : null}
+        <Box key="arb" flexDirection="row" flexWrap="wrap" columnGap={1}>
+          {actionsFor(b, t.state).map((o, j) => <Button key={`a:${at}:${j}`} label={o[0]} variant={j === 0 ? 'primary' : undefined} onPress={noop} />)}
+          <Button key={`w:${at}`} label="직접 쓰기…" onPress={noop} />
+          <Button key={`x:${at}`} label="닫기" dimColor onPress={noop} />
+        </Box>
+        {sel.compose ? <Input key={`in:${at}`} placeholder="이 작업에 대해 세션에 보낼 말" submitLabel="보내기" autoFocus onSubmit={noop} /> : null}
+      </Box>
+    )
+  }
+  const card = (x: Card) => (
+    <Box key={`cb-${x.ms.id}-${x.i}`} flexDirection="column">
+      <Button key={`t:${x.ms.id}:${refOf(x.ms, x.i)}`} plain onPress={noop}>
+        <Text wrap="truncate-end" color={COLOR[x.task.state]} dimColor={x.task.inferred && x.task.state !== 'done'} bold={isOpen(x.ms, x.i)}>
+          {ICON[x.task.state]} [M{x.ms.id}] {x.task.text}
+        </Text>
+      </Button>
+      {actionRow(x.ms, x.task, x.i)}
+    </Box>
+  )
+  const column = (key: string, label: string, cards: Card[], width: string) => (
+    <Box key={key} flexDirection="column" width={width} paddingRight={1} marginBottom={wide ? 0 : 1}>
+      <Text bold>{label} ({cards.length})</Text>
+      {cards.length === 0 ? <Text dimColor>없음</Text> : cards.slice(0, CAP).map(card)}
+      {cards.length > CAP ? <Text dimColor>… 외 {cards.length - CAP}건</Text> : null}
+    </Box>
+  )
+  const doneColumn = (width: string) => {
+    const done = cardsOf(b, ['done'])
+    if (open) return column('done', '완료', done, width)
+    const per = b.milestones.map(ms => ({ ms, n: ms.tasks.filter(t => t.state === 'done').length })).filter(x => x.n > 0)
+    return (
+      <Box key="done" flexDirection="column" width={width}>
+        <Text bold>완료 ({done.length})</Text>
+        {per.length === 0 ? <Text dimColor>아직 없음</Text> : per.map(x => (
+          <Text key={`dn-${x.ms.id}`} color="green">✓ M{x.ms.id} {x.n}건{x.ms.status === 'done' ? '' : ' (진행 중)'}</Text>
+        ))}
+      </Box>
+    )
+  }
+  const doing = cardsOf(b, ['doing', 'waiting']).sort((x, y) => (x.task.state === 'waiting' ? 1 : 0) - (y.task.state === 'waiting' ? 1 : 0))
+  const todo = cardsOf(b, ['todo'])
+  const byState = wide ? (
+    <Box key="cols" flexDirection="row">
+      {column('todo', '대기', todo, '33%')}
+      {column('doing', '진행', doing, '34%')}
+      {doneColumn('33%')}
+    </Box>
+  ) : (
+    <Box key="cols" flexDirection="column">
+      {column('doing', '진행', doing, '100%')}
+      {column('todo', '대기', todo, '100%')}
+      {doneColumn('100%')}
+    </Box>
+  )
+  const byMilestone = (
+    <Box key="ms" flexDirection="column">
+      {b.milestones.map(ms => {
+        const n = ms.tasks.filter(t => t.state === 'done').length
+        const head = ms.status === 'done' ? '✓' : ms.status === 'current' ? (ms.waiting ? '⏸' : '▶') : '·'
+        const fold = ms.status === 'done' && !open
+        return (
+          <Box key={`m-${ms.id}`} flexDirection="column" marginBottom={1}>
+            <Text bold color={ms.status === 'current' ? 'yellow' : ms.status === 'done' ? 'green' : undefined}>
+              {head} M{ms.id} {ms.name} ({n}/{ms.tasks.length})
+            </Text>
+            {about(ms) ? <Text dimColor wrap="truncate-end">{'  '}{about(ms)}</Text> : null}
+            {fold ? null : ms.tasks.map((t, i) => (
+              <Box key={`mb-${ms.id}-${i}`} flexDirection="column">
+                <Button key={`t:${ms.id}:${refOf(ms, i)}`} plain onPress={noop}>
+                  <Text wrap="truncate-end" color={COLOR[t.state]} dimColor={t.inferred && t.state !== 'done'} bold={isOpen(ms, i)}>
+                    {'  '}{t.state === 'done' ? '[x]' : t.state === 'doing' ? '[>]' : t.state === 'waiting' ? '[!]' : '[ ]'} {t.id ? `${t.id}: ` : ''}{t.text}
+                  </Text>
+                </Button>
+                {actionRow(ms, t, i)}
+              </Box>
+            ))}
+          </Box>
+        )
+      })}
+    </Box>
+  )
+  const info = [b.loop ? loopInfo(b.loop) : '', acceptanceLine(b), b.failed ? `실패 시도 ${b.failed}건` : ''].filter(Boolean).join(' · ')
+  return (
+    <Box key="workpane" flexDirection="column">
+      {asks.length ? <Button key="glance2" plain onPress={() => update($, screen, () => 'glance')}>{told.length ? <Text>보낸 답 {told.length} · 확인하는 중</Text> : <Text color="magenta" bold>내 차례 {asks.length}</Text>}<Text>{told.length ? '' : ' · 답을 기다리는 부탁이 있습니다'} · 누르면 한눈에 화면으로 갑니다.</Text></Button> : null}
+      {info ? <Text key="info" dimColor wrap="truncate-end">{info}</Text> : null}
+      {notes(b).map((x, i) => <Text key={`n-${i}`} dimColor>⚠ {x}</Text>)}
+      <Box key="tools" flexDirection="row" flexWrap="wrap" columnGap={1} marginBottom={1}>
+        <Button key="view" label={mode === 'state' ? '마일스톤별 보기' : '상태별 보기'} onPress={() => update($, view, v => (v === 'state' ? 'milestone' : 'state'))} />
+        <Button key="done" label={open ? '완료 접기' : '완료 펼치기'} onPress={() => update($, expandDone, v => !v)} />
+      </Box>
+      {mode === 'state' ? byState : byMilestone}
+      {counts(b).taskTotal > 0 && b.milestones.every(m => m.source === 'legacy') ? (
+        <Text key="legacy" dimColor wrap="truncate-end">작업 상태는 마일스톤 기록에서 추정했습니다 (흐린 카드). goaljaby 0.7+는 작업별로 기록합니다.</Text>
+      ) : null}
+      {b.lastValidation ? <Text key="val" dimColor wrap="truncate-end">최근 검증: {b.lastValidation}</Text> : null}
+      {web ? <Box key="weblink" flexDirection="row"><Text dimColor>웹 보드: </Text><Link key="wl" href={web} label={web} /></Box> : null}
+      <Text key="tip" dimColor wrap="truncate-end">카드를 누르면 아래에 행동 버튼이 펼쳐집니다 (마우스 또는 Ctrl+X Tab 뒤 화살표·Enter)</Text>
+    </Box>
   )
 }
 
@@ -256,7 +630,7 @@ async function boardCommand($: any, e: any): Promise<{ text: string; at?: string
   // Paseo: 보드는 옆 웹 탭이 보여 주므로 채팅에는 한 줄 요약과 탭 상태만 남긴다. 웹을 못 켜면 마크다운 보드로 대신한다
   if (await isPaseo($)) {
     const w = await webLine($, dir)
-    return { text: w ? [`**${summaryLine(b)}**`, ...(b.loop ? [loopLine(b.loop)] : []), boardNote(b), w].filter(Boolean).join('\n\n') : summaryText(b), at }
+    return { text: w ? [`**${farLine(b)} ${youLine(b)}**`, noteLine(b), w].filter(Boolean).join('\n\n') : summaryText(b), at }
   }
   return { text: summaryText(b), at }
 }
@@ -286,18 +660,28 @@ export const register: Register = on => {
         if (!cur) return
         const s = await stamp($, cur.dir)
         if (s !== last) { last = s; await refresh($, cur.dir) }
+        else if (!cur.stale && (await $.clock.now()) - (cur.touched ?? 0) > STALE_MS) await update($, board, b => b && { ...b, stale: true })
+        const p = await read($, pending)
+        if (p?.loose && Date.now() - p.at > LOOSE_MS) await update($, pending, () => null)
       } catch { /* 이번 주기만 건너뜀 */ }
     })
     return next(e)
   })
 
-  // 카드에서 보낸 지시의 턴: 시작을 확인한 뒤 끝나면 잠금을 푼다
+  // 보낸 글로 시작한 턴이 끝나면 잠금을 푼다. 하위 에이전트의 턴과 그사이 다른 글로 시작한 턴은 세지 않는다
   on('turn.start', async ($, e, next) => {
-    try { const p = await read($, pending); if (p && !p.started) await update($, pending, () => ({ ...p, started: true })) } catch { /* 잠금 표시만 영향 */ }
+    if (e.agentId === undefined) {
+      running = e.turnId
+      try {
+        await update($, working, () => true)
+        const p = await read($, pending)
+        if (p && !p.turnId && squash(e.text).includes(squash(p.text))) await update($, pending, () => ({ ...p, turnId: e.turnId }))
+      } catch { /* 잠금 표시만 영향 */ }
+    }
     return next(e)
   })
-  on('turn.complete', async ($, e, next) => { await release($); return next(e) })
-  on('turn.abort', async ($, e, next) => { await release($); return next(e) })
+  on('turn.complete', async ($, e, next) => { if (e.agentId === undefined) await finish($, e.turnId); return next(e) })
+  on('turn.abort', async ($, e, next) => { await finish($, e.turnId); return next(e) })
 
   // 사람이 Esc나 패널 테두리의 ×로 닫으면 ✕ 닫기 버튼과 똑같이 입력창 위 요약 줄도 내린다
   on('ui.close', async ($, e, next) => {
@@ -309,58 +693,61 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // 패널 누르기: t 카드 펼치기/접기 · a 빠른 행동 보내기 · w 직접 쓰기 열기 · x 닫기
+  // 패널 누르기. 한눈에: p 답 고르기 · send 보내기 · go 확인하고 보내기 · back 다시 고르기 · still/explain/look 묻기 · s 단계 설명
+  // 작업판: t 카드 펼치기/접기 · a 빠른 행동 보내기 · w 직접 쓰기 열기 · x 닫기
   on('ui.press', async ($, e, next) => {
     const mine = e.plugin === 'playmaker' && e.requestId === PANE
+    const done = { element: e.element }
     if (mine && e.element === 'close') {
       // 패널을 닫고 입력창 위 요약 줄도 내린다. /playmaker로 다시 연다
       const b = await read($, board)
       if (b) await update($, board, () => ({ ...b, show: false }))
       await update($, selected, () => null)
       await $.ui.close({ id: PANE })
-      return { element: e.element }
+      return done
     }
     if (mine && e.element === 'web') {
       const b = await read($, board)
-      if (!b) return { element: e.element }
+      if (!b) return done
       const w = await startWeb($, b.dir, 'explicit')
-      if ('error' in w) { $.ui.toast('웹 보기를 켜지 못했습니다'); return { element: e.element } }
-      await update($, webUrl, () => w.url)
+      if ('error' in w) { $.ui.toast('웹 보기를 켜지 못했습니다. 까닭은 /playmaker web 으로 볼 수 있습니다'); return done }
       try { await $.process.run(['open', w.url], { timeoutMs: 5000 }) } catch { $.ui.toast(`브라우저를 열지 못했습니다: ${w.url}`) }
-      return { element: e.element }
+      return done
     }
-    const m = mine ? e.element.match(/^([tawx]):([^:]+):(\d+)(?::(\d+))?$/) : null
+    if (mine && (await glancePress($, e.element))) return done
+    const m = mine ? e.element.match(/^([tawx]):([^:]+):([^:]+)(?::(\d+))?$/) : null
     if (!m) {
       // 다시 그리기 직전의 버튼이 눌리면 그 손잡이가 이미 사라져 있다: 무시하고 다음 그림을 기다린다
-      try { return await next(e) } catch { return { element: e.element } }
+      try { return await next(e) } catch { return done }
     }
-    const [, kind, mid, si, sj] = m
-    const key = `${mid}:${si}`
+    const [, kind, ms = '', ref = '', act] = m
+    const key = `${ms}:${ref}`
     if (kind === 't') {
       const was = await read($, selected)
-      await update($, selected, () => (was?.key === key ? null : { key, compose: false }))
-      if (was?.key !== key && !(await read($, pending))) void $.ui.focus({ requestId: PANE, key: `a:${mid}:${si}:0` }).catch(noop)
-      return
+      const tasks = (await read($, board))?.milestones.find(x => x.id === ms)?.tasks ?? []
+      const words = (ref.startsWith('#') ? tasks[Number(ref.slice(1))] : tasks.find(t => t.id === ref))?.text ?? ''
+      await update($, selected, () => (was?.key === key && (!ref.startsWith('#') || was.on === words) ? null : { key, on: words, compose: false }))
+      if (was?.key !== key && !(await read($, pending))) void $.ui.focus({ requestId: PANE, key: `a:${key}:0` }).catch(noop)
+      return done
     }
-    if (kind === 'x') { await update($, selected, () => null); return }
+    if (kind === 'x') { await update($, selected, () => null); return done }
     if (kind === 'w') {
-      await update($, selected, () => ({ key, compose: true }))
+      await update($, selected, was => ({ key, on: was?.key === key ? was.on : '', compose: true }))
       // 입력칸으로 포커스를 옮긴다. 버튼에 남아 있으면 친 글자가 아래 입력창으로 간다
       void $.ui.focus({ requestId: PANE, key: `in:${key}` }).catch(noop)
-      return
+      return done
     }
-    const hit = await taskAt($, mid, Number(si))
-    const opt = hit && actionsFor(hit.task.state, hit.loop, hit.blocked)[Number(sj)]
-    if (hit && opt) await sendTask($, hit.ms, hit.task, Number(si), opt[0], opt[1])
+    await sendTask($, ms, ref, { act: Number(act) })
+    return done
   })
 
   // 직접 쓰기 입력칸에서 Enter
   on('ui.input', async ($, e, next) => {
-    const m = e.plugin === 'playmaker' && e.requestId === PANE && e.kind === 'submit' ? e.element.match(/^in:([^:]+):(\d+)$/) : null
+    const m = e.plugin === 'playmaker' && e.requestId === PANE && e.kind === 'submit' ? e.element.match(/^in:([^:]+):([^:]+)$/) : null
     if (!m) return next(e)
-    const hit = await taskAt($, m[1], Number(m[2]))
-    if (hit) await sendTask($, hit.ms, hit.task, Number(m[2]), '직접 쓴 지시', e.value)
-    return { element: e.element, value: '' }
+    if (!e.value.trim()) return { element: e.element, value: '' }
+    const sent = await sendTask($, m[1] ?? '', m[2] ?? '', { text: e.value })
+    return { element: e.element, value: sent ? '' : e.value } // 못 보냈으면 쓴 글을 지우지 않는다
   })
 
   // /goal로 골을 시작하면(골잡이 승인 뒤 자동 /goal 포함) 그 골 폴더의 보드를 연다.
@@ -370,7 +757,9 @@ export const register: Register = on => {
     const args = e.args.trim()
     if (!args || /^(clear|stop|cancel|off|status|pause|resume)$/i.test(args)) return r
     try {
-      const dir = await locate($, '')
+      // 답을 보낸 뒤 골이 다시 시작된 것이면 지금 보드를 그대로 둔다. 다시 찾으면 같은 프로젝트의 다른 골로 옮겨 갈 수 있다
+      const cur = await read($, board)
+      const dir = cur && (await runsGoalOf($, cur.dir, args)) ? cur.dir : await locate($, '')
       if (dir) {
         const b = await refresh($, dir, true)
         last = await stamp($, dir)
@@ -389,140 +778,34 @@ export const register: Register = on => {
   on('command.run', { command: 'playmaker:playmaker' }, async ($, e) => { const r = await boardCommand($, e); if (r.at) last = r.at; return { text: r.text } })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Input, Link } = $.ui.resolve(e)
+    const ui = $.ui.resolve(e)
+    const { Box, Text, Button } = ui
     const b = await read($, board)
     if (!b) return <Text dimColor>골 폴더를 찾지 못했습니다. /playmaker &lt;경로&gt;</Text>
-    const mode = await read($, view)
-    const open = await read($, expandDone)
-    const cols = e.props.bodyColumns ?? 80
-    const wide = cols >= WIDE
-    const c = counts(b)
-
+    const at = await read($, screen)
     const sent = await read($, pending)
-    const sel = await read($, selected)
-    const web = await read($, webUrl)
-    const idx = (x: Card) => x.ms.tasks.indexOf(x.task)
-    // 펼친 카드 아래 행동 줄
-    const actionRow = (ms: Milestone, t: Task, i: number) => {
-      if (sel?.key !== `${ms.id}:${i}`) return null
-      if (sent) return <Text key="ar" color="cyan" wrap="truncate-end">{`   ↗ ${sent.task} ${sent.label} — 답이 끝나면 보낼 수 있습니다`}</Text>
-      return (
-        <Box key="ar" flexDirection="column" paddingLeft={3} marginBottom={1}>
-          <Box key="arb" flexDirection="row" flexWrap="wrap">
-            {actionsFor(t.state, !!b.loop, b.blocked !== undefined).flatMap((o, j) => [<Button key={`a:${ms.id}:${i}:${j}`} label={o[0]} variant={j === 0 ? 'primary' : undefined} onPress={noop} />, <Text key={`sp${j}`}> </Text>])}
-            <Button key={`w:${ms.id}:${i}`} label="직접 쓰기…" onPress={noop} />
-            <Text key="spw"> </Text>
-            <Button key={`x:${ms.id}:${i}`} label="닫기" dimColor onPress={noop} />
-          </Box>
-          {sel.compose ? <Input key={`in:${ms.id}:${i}`} placeholder="이 작업에 대해 세션에 보낼 말" submitLabel="보내기" autoFocus onSubmit={noop} /> : null}
-        </Box>
-      )
-    }
-    const card = (x: Card) => (
-      <Box key={`cb-${x.key}`} flexDirection="column">
-        <Button key={`t:${x.ms.id}:${idx(x)}`} plain onPress={noop}>
-          <Text wrap="truncate-end" color={COLOR[x.task.state]} dimColor={x.task.inferred && x.task.state !== 'done'} bold={sel?.key === `${x.ms.id}:${idx(x)}`}>
-            {ICON[x.task.state]} [M{x.ms.id}] {x.task.text}
-          </Text>
-        </Button>
-        {actionRow(x.ms, x.task, idx(x))}
-      </Box>
-    )
-
-    const column = (key: string, label: string, cards: Card[], width: string) => (
-      <Box key={key} flexDirection="column" width={width} paddingRight={1} marginBottom={wide ? 0 : 1}>
-        <Text bold>{label} ({cards.length})</Text>
-        {cards.length === 0 ? <Text dimColor>없음</Text> : cards.slice(0, CAP).map(card)}
-        {cards.length > CAP ? <Text dimColor>… 외 {cards.length - CAP}건</Text> : null}
-      </Box>
-    )
-
-    const doneColumn = (width: string) => {
-      const done = cardsOf(b, ['done'])
-      if (open) return column('done', '완료', done, width)
-      const per = b.milestones.map(ms => ({ ms, n: ms.tasks.filter(t => t.state === 'done').length })).filter(x => x.n > 0)
-      return (
-        <Box key="done" flexDirection="column" width={width}>
-          <Text bold>완료 ({done.length})</Text>
-          {per.length === 0 ? <Text dimColor>아직 없음</Text> : per.map(x => (
-            <Text key={`dn-${x.ms.id}`} color="green">✓ M{x.ms.id} {x.n}건{x.ms.status === 'done' ? '' : ' (진행 중)'}</Text>
-          ))}
-        </Box>
-      )
-    }
-
-    const doing = cardsOf(b, ['doing', 'waiting']).sort((x, y) => (x.task.state === 'waiting' ? 1 : 0) - (y.task.state === 'waiting' ? 1 : 0))
-    const todo = cardsOf(b, ['todo'])
-
-    const byState = wide ? (
-      <Box key="cols" flexDirection="row">
-        {column('todo', '대기', todo, '33%')}
-        {column('doing', '진행', doing, '34%')}
-        {doneColumn('33%')}
-      </Box>
-    ) : (
-      <Box key="cols" flexDirection="column">
-        {column('doing', '진행', doing, '100%')}
-        {column('todo', '대기', todo, '100%')}
-        {doneColumn('100%')}
-      </Box>
-    )
-
-    const byMilestone = (
-      <Box key="ms" flexDirection="column">
-        {b.milestones.map(ms => {
-          const n = ms.tasks.filter(t => t.state === 'done').length
-          const head = ms.status === 'done' ? '✓' : ms.status === 'current' ? (ms.waiting ? '⏸' : '▶') : '·'
-          const fold = ms.status === 'done' && !open
-          return (
-            <Box key={`m-${ms.id}`} flexDirection="column" marginBottom={1}>
-              <Text bold color={ms.status === 'current' ? 'yellow' : ms.status === 'done' ? 'green' : undefined}>
-                {head} M{ms.id} {ms.name} ({n}/{ms.tasks.length})
-              </Text>
-              {about(ms) ? <Text dimColor wrap="truncate-end">{'  '}{about(ms)}</Text> : null}
-              {fold ? null : ms.tasks.map((t, i) => (
-                <Box key={`mb-${ms.id}-${i}`} flexDirection="column">
-                  <Button key={`t:${ms.id}:${i}`} plain onPress={noop}>
-                    <Text wrap="truncate-end" color={COLOR[t.state]} dimColor={t.inferred && t.state !== 'done'} bold={sel?.key === `${ms.id}:${i}`}>
-                      {'  '}{t.state === 'done' ? '[x]' : t.state === 'doing' ? '[>]' : t.state === 'waiting' ? '[!]' : '[ ]'} {t.id ? `${t.id}: ` : ''}{t.text}
-                    </Text>
-                  </Button>
-                  {actionRow(ms, t, i)}
-                </Box>
-              ))}
-            </Box>
-          )
-        })}
-      </Box>
-    )
-
+    const cols = e.props.bodyColumns ?? 80
+    const told = sent?.dir === b.dir ? sent.asks : []
+    const n = openAsks(b).filter(a => !told.includes(a.id)).length
     return (
       <Box flexDirection="column">
-        {b.goal ? <Text bold wrap="truncate-end">{b.goal}</Text> : null}
-        <Text dimColor>{summaryLine(b)}</Text>
-        {b.loop ? <Text key="loop" color={b.loop.status === 'done' ? 'green' : undefined} dimColor={b.loop.status !== 'done'} wrap="truncate-end">{loopInfo(b.loop)}</Text> : null}
-        {b.loop && loopGate(b.loop) ? <Text key="gate" color="magenta" bold wrap="truncate-end">{loopGate(b.loop)}</Text> : null}
-        {blockedGate(b) ? <Text key="blocked" color="magenta" bold wrap="truncate-end">{blockedGate(b)}</Text> : null}
-        {b.acceptance ? <Text key="accept" color={b.acceptance.passed === b.acceptance.total ? 'green' : undefined} dimColor={b.acceptance.passed !== b.acceptance.total} wrap="truncate-end">{acceptanceLine(b)}</Text> : null}
-        {b.acceptanceInvalid ? <Text key="acceptwarn" color="yellow" wrap="truncate-end">{ACCEPTANCE_WARN}</Text> : null}
-        {b.mismatch.slice(0, 2).map((m, i) => <Text key={`mm-${i}`} color="yellow" wrap="truncate-end">⚠ {m}</Text>)}
-        {sent ? <Text key="sent" color="cyan" wrap="truncate-end">{`↗ ${sent.task} ${sent.label} 보냄 · 세션이 답하는 중 (끝나면 다른 카드도 누를 수 있습니다)`}</Text> : null}
-        <Box key="bar" flexDirection="row" marginY={1}>
-          <Button key="view" label={mode === 'state' ? '마일스톤별 보기' : '상태별 보기'} onPress={() => update($, view, v => (v === 'state' ? 'milestone' : 'state'))} />
-          <Text> </Text>
-          <Button key="done" label={open ? '완료 접기' : '완료 펼치기'} onPress={() => update($, expandDone, v => !v)} />
-          <Text> </Text>
+        <Text key="name" bold wrap="truncate-end">{b.name}</Text>
+        <Text key="far">{farLine(b)}</Text>
+        <Text key="you" color={n && !told.length ? 'magenta' : undefined} bold={!!n && !told.length}>{told.length ? '보내신 답을 확인하는 중입니다.' : youLine(b)}</Text>
+        {warnings(b).slice(0, 3).map((m, i) => <Text key={`w-${i}`} color="yellow">⚠ {m}</Text>)}
+        <Box key="bar" flexDirection="row" flexWrap="wrap" columnGap={1} marginY={1}>
+          <Button key="glance" label={`한눈에${n ? ` ${n}` : ''}`} variant={at === 'glance' ? 'primary' : undefined} onPress={() => update($, screen, () => 'glance')} />
+          <Button key="work" label="작업판" variant={at === 'work' ? 'primary' : undefined} onPress={() => update($, screen, () => 'work')} />
           <Button key="web" label="브라우저로 열기" onPress={noop} />
-          <Text> </Text>
           <Button key="close" label="✕ 닫기" role="dismiss" onPress={noop} />
         </Box>
-        {mode === 'state' ? byState : byMilestone}
-        {c.taskTotal > 0 && b.milestones.every(m => m.source === 'legacy') ? (
-          <Text dimColor wrap="truncate-end">작업 상태는 마일스톤 기록에서 추정했습니다 (흐린 카드). goaljaby 0.7+는 작업별로 기록합니다.</Text>
+        {sent && !told.length ? (
+          <Box key="told" flexDirection="column" marginBottom={1}>
+            <Text color="cyan">{`보낸 글: 「${sent.label}」${sent.dir === b.dir ? '' : ' (다른 골)'}. 답은 이 대화에 나옵니다. 답이 끝나면 다시 보낼 수 있습니다.`}</Text>
+            <Button key="free" plain dimColor label="기다리지 않고 다시 보내기" onPress={noop} />
+          </Box>
         ) : null}
-        {b.lastValidation ? <Text dimColor wrap="truncate-end">최근 검증: {b.lastValidation}</Text> : null}
-        {web ? <Box key="weblink" flexDirection="row"><Text dimColor>웹 보드: </Text><Link key="wl" href={web} label={web} /></Box> : null}
-        <Text dimColor wrap="truncate-end">카드를 누르면 아래에 행동 버튼이 펼쳐집니다 (마우스 또는 Ctrl+X Tab 뒤 화살표·Enter)</Text>
+        {at === 'glance' ? await glancePane($, ui, b, sent, cols) : await workPane($, ui, b, sent, cols)}
       </Box>
     )
   })
@@ -531,11 +814,14 @@ export const register: Register = on => {
     const b = await read($, board)
     if (!b || !b.show) return next(e)
     const { Box, Text } = $.ui.resolve(e)
+    const p = await read($, pending)
+    const sent = p?.dir === b.dir ? p.asks : []
+    const note = noteLine(b, sent)
+    const mine = openAsks(b).length > 0 && !sent.length
     return (
       <Box flexDirection="column">
-        <Text dimColor wrap="truncate-end">{summaryLine(b)}</Text>
-        {b.loop ? <Text color={loopGate(b.loop) ? 'magenta' : undefined} dimColor={!loopGate(b.loop)} bold={!!loopGate(b.loop)} wrap="truncate-end">{loopLine(b.loop)}</Text> : null}
-        {boardNote(b) ? <Text color={blockedGate(b) ? 'magenta' : undefined} dimColor={!blockedGate(b)} bold={!!blockedGate(b)} wrap="truncate-end">{boardNote(b)}</Text> : null}
+        <Text dimColor wrap="truncate-end">{[summaryLine(b, sent), b.loop ? loopInfo(b.loop) : ''].filter(Boolean).join(' · ')}</Text>
+        {note ? <Text color={mine ? 'magenta' : undefined} bold={mine} dimColor={!mine} wrap="truncate-end">{note}</Text> : null}
         {await next(e)}
       </Box>
     )
