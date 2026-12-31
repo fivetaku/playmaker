@@ -25,9 +25,9 @@ function place() {
   const run = async thread => {
     let out = '', done = false
     const c = spawn('sh', [SH, goal], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: tmp, CODEX_THREAD_ID: thread } })
-    kids.push(c); c.stdout.on('data', d => { out += d }); c.stderr.on('data', d => { out += d }); c.on('exit', () => { done = true })
+    kids.push(c); c.stdout.on('data', d => { out += d }); c.stderr.on('data', d => { out += d }); c.on('close', () => { done = true })
     for (let i = 0; i < 100 && !/URL \S+/.test(out) && !done; i++) await wait(50)
-    return { out, url: out.match(/URL (\S+)/)?.[1], child: c, alive: () => !done }
+    return { out, said: () => out, url: out.match(/URL (\S+)/)?.[1], child: c, alive: () => !done }
   }
   // 새 서버가 뜨면 주소와 토큰이 임시 이름에서 제자리로 옮겨진다
   const token = async () => { for (let i = 0; i < 60 && readdirSync(tmp).some(f => f.includes('.new.')); i++) await wait(50); return readFileSync(join(tmp, readdirSync(tmp).find(f => f.endsWith('.token'))), 'utf8') }
@@ -71,6 +71,43 @@ describe('Codex', { concurrency: 4 }, () => {
       assert.ok(!a.alive(), '옛 스레드의 보드는 꺼졌다')
       await send(b.url, await p.token(), { kind: 'explain' })
       assert.ok(readFileSync(p.log, 'utf8').includes('<thread-bbbb>'))
+    } finally { p.stop() }
+  })
+
+  test('답을 기다리는 보드는 다른 스레드가 불러도 바꾸지 않고 까닭을 알린다. 풀린 뒤에는 바꾼다', async () => {
+    const p = place()
+    try {
+      const a = await p.run('thread-aaaa'), token = await p.token()
+      await send(a.url, token, { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '올려요' }] })
+      const b = await p.run('thread-bbbb')
+      for (let i = 0; i < 40 && b.alive(); i++) await wait(50)
+      assert.equal(b.url, a.url); assert.match(b.out, /reused\nNOTE 먼저 연 Codex 대화로 보낸 답을 기다리는 중/)
+      assert.match((await send(b.url, token, { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '아직이요' }] })).error, /먼저 보낸 글/)
+      // 하던 일이 글을 다듬은 것만으로는 풀리지 않고, 까닭이 날짜와 함께 적히면 풀린다
+      const board = async () => (await fetch(a.url + 'api/board')).json()
+      writeFileSync(join(p.goal, 'PROGRESS.md'), PROGRESS.replace('올릴까요?', '홈페이지에 올릴까요?'))
+      assert.ok((await board()).lock)
+      writeFileSync(join(p.goal, 'PROGRESS.md'), PROGRESS.replace('  - 답:', '  - 이유: 2027-01-05에 다시 묻습니다.\n  - 답:'))
+      assert.equal((await board()).ended.how, 'checked')
+      const c = await p.run('thread-bbbb')
+      assert.notEqual(c.url, a.url)
+    } finally { p.stop() }
+  })
+
+  test('켜는 사이에 먼저 연 보드에서 답을 보냈으면 그 보드를 그대로 쓰고, 열리지 않는 새 주소 대신 쓸 주소를 알린다', async () => {
+    const p = place()
+    try {
+      const a = await p.run('thread-aaaa'), token = await p.token()
+      writeFileSync(join(p.tmp, 'bin/node'), `#!/bin/sh\n[ "$1" = -e ] || sleep 1.5\nexec "${process.execPath}" "$@"\n`) // 새 서버가 늦게 뜬다
+      chmodSync(join(p.tmp, 'bin/node'), 0o755)
+      const up = p.run('thread-bbbb')
+      await wait(700)
+      assert.equal((await send(a.url, token, { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '올려요' }] })).ok, true)
+      const b = await up
+      for (let i = 0; i < 60 && b.alive(); i++) await wait(50)
+      assert.ok(!b.alive())
+      assert.ok(b.said().endsWith('이 대화가 답을 받습니다.\n') && b.said().includes(`\nURL ${a.url} reused\nNOTE 켜는 사이에`), b.said())
+      assert.ok((await (await fetch(a.url + 'api/board')).json()).lock, '답을 보낸 것을 잊지 않았다')
     } finally { p.stop() }
   })
 

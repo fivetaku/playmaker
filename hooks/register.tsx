@@ -33,7 +33,9 @@ const pending = atom({ plugin: 'playmaker', key: 'pending' } as const, null as P
 const working = atom({ plugin: 'playmaker', key: 'working' } as const, false) // 이 세션이 지금 일하는 중인가
 
 let running: string | null = null // 지금 도는 본 대화 턴
-let from = '' // 그 턴을 시작한 것이 이 화면에서 보낸 글이면 그 글의 골 폴더
+let from = '' // 그 턴을 시작한 것이 보드(이 화면이나 웹)에서 보낸 글이면 그 글의 골 폴더
+let seen = '' // 이 창이 마지막으로 읽거나 쓴 골 폴더. 찾는 범위보다 깊어도 후보에 넣는다. 어느 골인지 정하지는 않는다
+let hands = '' // 그중 이 대화가 쓴 것. 줄이 같은 안 끝난 골이 여럿이면 이 골이다
 let home: { dir: string; show: boolean } | null = null // 지금 보드의 골. /clear나 /resume으로 대화가 바뀌면 보드 상태가 비므로 이것으로 다시 연다
 const squash = (s: string) => s.replace(/\s+/g, ' ').trim()
 
@@ -46,6 +48,44 @@ const chosen = (b: Board, p: Record<string, string>): Pick[] => openAsks(b).flat
   return label !== undefined && a.answers.some(x => x.label === label) ? [{ a, label, why: whyConfirm(a, label) }] : []
 })
 
+// 창을 둘 띄우면 잠금이 따로라 한쪽에서 보낸 답을 다른 쪽이 모른다. 보낸 답을 창들이 함께 쓰는 저장소에 적어 두고, 다른 창이 같은 부탁에 답하려 하면 한 번 알린다.
+// 저장소를 쓸 수 없으면 알리지 못할 뿐 보내는 데는 지장이 없다
+type Told = { by: string; at: number; label: string; was: string }
+const TOLD_MS = 6 * 3600_000 // 그 창이 꺼져서 지우지 못한 것은 이만큼만 본다
+const toldKey = (dir: string, id: string) => `sent:${dir}#${id}`
+const warned = new Set<string>() // 이미 알린 쪽지
+let noting: Promise<unknown> = Promise.resolve() // 이 창이 쪽지를 적고 지우는 차례. 보내는 일은 이것을 기다리지 않는다
+
+// 다른 대화가 이미 답했고 아직 알리지 않은 부탁들의 답
+async function toldElsewhere($: any, b: Board, about: Pending['about']): Promise<string[]> {
+  const got: string[] = []
+  try {
+    const me = await $.session.id()
+    for (const { id } of about) {
+      const t: Told | undefined = await $.store.get(toldKey(b.dir, id)), once = `${b.dir}#${id}#${t?.at}`
+      if (!t || t.by === me || Date.now() - t.at > TOLD_MS || warned.has(once) || handled(b, [{ id, was: t.was }], null)) continue // 글만 다듬은 것은 다룬 것이 아니다
+      warned.add(once)
+      got.push(t.label)
+    }
+  } catch { /* 알리지 못할 뿐이다 */ }
+  return got
+}
+// labels가 있으면 적고, 없으면 그 글(at)이 적은 것만 지운다
+const tell = ($: any, p: { dir: string; at: number; about: Pending['about'] }, labels?: Record<string, string>): Promise<unknown> => (noting = noting.then(async () => {
+  try {
+    const by = await $.session.id()
+    for (const { id, was } of p.about) {
+      const key = toldKey(p.dir, id), t: Told | undefined = labels ? undefined : await $.store.get(key)
+      if (labels) await $.store.set(key, { by, at: p.at, label: labels[id] ?? '', was })
+      else if (t && t.by === by && t.at === p.at) await $.store.delete(key)
+    }
+  } catch { /* 다른 창에 알리지 못할 뿐이다 */ }
+}))
+// 이 대화가 적은 쪽지를 모두 지운다: 대화가 끝나면 그 답을 다룰 턴도 없다
+async function forget($: any, by: string) {
+  try { for (const k of await $.store.keys()) if (k.startsWith('sent:') && (await $.store.get(k))?.by === by) await $.store.delete(k) } catch { /* 6시간 뒤에는 보지 않는다 */ }
+}
+
 // 사람이 누른 것을 이 세션에 보낸다. 글은 웹 보드와 같은 함수(compose)로 만든다.
 // 보내기 직전에 기록을 다시 읽는다. 화면에 보이던 것과 달라졌으면 compose가 거절한다
 async function sendOrder($: any, order: Order | ((b: Board) => Order), said: Record<string, string> = {}): Promise<boolean> {
@@ -56,19 +96,29 @@ async function sendOrder($: any, order: Order | ((b: Board) => Order), said: Rec
   if (busy) { $.ui.toast(`먼저 보낸 글(「${busy.label}」)의 답을 기다리는 중입니다`); return false }
   const made = compose(b, typeof order === 'function' ? order(b) : order, 'claude')
   if ('error' in made) { $.ui.toast(made.error); return false }
+  const theirs = made.asks.length ? await toldElsewhere($, b, made.about) : []
+  if (theirs.length) {
+    // 알림 칸은 석 줄뿐이다. 답 이름이 길면 줄여서 뒤의 할 일이 잘리지 않게 한다
+    $.ui.toast(`이미 답한 부탁입니다(${theirs.map(x => `「${x.length > 12 ? `${x.slice(0, 11)}…` : x}」`).join(', ')}). 한 번 더 누르면 지금 고른 답을 보냅니다. 다른 창이 있으면 먼저 봐 주세요`, { timeoutMs: 12_000 })
+    return false
+  }
   // 골이 도는 동안에는 묻는 글을 돌고 있는 턴에 끼워 넣는다. 기다리면 골이 끝난 뒤에야 답이 온다.
   // 부탁의 답과 "아직 필요한지"는 골을 다시 시작하게 하므로 자기 턴으로 보낸다
   const loose = !!running && !made.about.length
   const card = await read($, selected)
-  await update($, pending, () => ({ dir: b.dir, label: made.label, task: made.task, text: made.text, asks: made.asks, about: made.about, picks: said, at: Date.now(), turnId: loose ? running : null, queued: !loose && !!running, loose }))
+  const at = Date.now()
+  await update($, pending, () => ({ dir: b.dir, label: made.label, task: made.task, text: made.text, asks: made.asks, about: made.about, picks: said, at, turnId: loose ? running : null, queued: !loose && !!running, loose }))
   await update($, selected, () => null)
   await update($, care, () => false)
+  const note = { dir: b.dir, at, about: made.about }
+  if (made.asks.length) void tell($, note, Object.fromEntries((typeof order !== 'function' && order.kind === 'answer' ? order.picks : []).map(x => [x.id, x.label])))
   try {
     const r: any = loose ? await $.prompt.submit({ text: made.text, asUser: true, wait: false }) : await submitAsPerson($, made.text, made.label)
     if (r?.drop) throw new Error(r.drop)
     return true
   } catch {
-    await update($, pending, () => null)
+    if (made.asks.length) void tell($, note)
+    await update($, pending, p => (p?.at === at && p.text === made.text ? null : p)) // 그사이 다른 답을 보냈으면 그 답의 잠금은 그대로 둔다
     await update($, selected, () => card)
     $.ui.toast('보내지 못했습니다. 다시 눌러 보시고, 그래도 안 되면 이 대화에 직접 적어 주세요')
     return false
@@ -87,19 +137,23 @@ async function submitAsPerson($: any, text: string, said: string) {
 async function finish($: any, turnId: string) {
   try {
     if (running === turnId) { running = null; await update($, working, () => false) }
-    if ((await read($, pending))?.turnId === turnId) await update($, pending, () => null)
+    const p = await read($, pending)
+    if (p?.turnId !== turnId) return
+    await update($, pending, () => null)
+    if (p.asks.length) await tell($, p)
   } catch { /* 잠금 표시만 영향 */ }
 }
 
 async function sendAnswers($: any) {
   const b = await read($, board)
   if (!b) return
-  const got = chosen(b, await read($, picks))
+  const was = await read($, picks)
+  const got = chosen(b, was)
   const said = Object.fromEntries(got.map(x => [askKey(b, x.a), x.label]))
   // 보내는 답은 먼저 비운다. submit은 그 글의 차례가 와야 돌아오므로, 기다렸다 비우면 그사이 다른 답을 보낼 때 같은 답이 또 간다
   await update($, picks, p => Object.fromEntries(Object.entries(p).filter(([k]) => !(k in said))))
   const ok = await sendOrder($, { kind: 'answer', picks: got.map(x => ({ n: b.asks.indexOf(x.a), id: x.a.id, label: x.label, on: face(x.a) })) }, said)
-  if (!ok) await update($, picks, p => ({ ...said, ...p }))
+  if (!ok) await update($, picks, p => ({ ...Object.fromEntries(Object.entries(was).filter(([k]) => k in said)), ...p }))
 }
 
 // 카드를 가리키는 이름: 작업 번호. 번호가 없거나 같은 번호가 앞에 또 있으면 순서로 가리킨다
@@ -139,7 +193,7 @@ async function touchedAt($: any, dir: string): Promise<number> {
 }
 
 // 작업 폴더 → 하위 2단계까지, 이름순(결정론적)으로 탐색. 최근에 바뀐 골 폴더부터 돌려준다. also: 찾는 범위 밖에 있어도 넣을 폴더
-async function goalDirs($: any, base: string, also = ''): Promise<string[]> {
+async function goalDirs($: any, base: string, ...also: (string | undefined)[]): Promise<string[]> {
   const found: { dir: string; at: number }[] = []
   let seen = 0
   const visit = async (dir: string, depth: number) => {
@@ -160,7 +214,11 @@ async function goalDirs($: any, base: string, also = ''): Promise<string[]> {
     }
   }
   await visit(base, 0)
-  if (also && !found.some(x => x.dir === also) && (await isGoalDir($, also))) found.push({ dir: also, at: await touchedAt($, also).catch(() => 0) })
+  for (const x of found) x.dir = await oneName($, x.dir)
+  for (const x of also) {
+    const dir = x && (await oneName($, x))
+    if (dir && !found.some(x => x.dir === dir) && (await isGoalDir($, dir))) found.push({ dir, at: await touchedAt($, dir).catch(() => 0) })
+  }
   return found.sort((a, b) => b.at - a.at || a.dir.localeCompare(b.dir)).map(x => x.dir)
 }
 
@@ -194,13 +252,17 @@ async function stamp($: any, dir: string): Promise<string> {
   return (await Promise.all(files.map(one))).join('|')
 }
 
-async function refresh($: any, dir: string, show?: boolean): Promise<Board> {
+// 골 기록을 읽기만 한다. 화면의 보드는 바꾸지 않는다
+async function readGoal($: any, dir: string) {
   const plan = await $.fs.read(`${dir}/PLAN.md`)
   const progress = await $.fs.read(`${dir}/PROGRESS.md`)
-  const now = await $.clock.now()
   const [validation, acceptance, goalCommand, loop] = await Promise.all([readText($, `${dir}/VALIDATION.md`), readText($, `${dir}/acceptance.json`), readText($, `${dir}/goal-command.md`), loadLoop($, dir)])
-  const parsed = readBoard(dir, { plan, progress, validation, acceptance, goalCommand, loop })
-  const touched = await touchedAt($, dir)
+  return { b: readBoard(dir, { plan, progress, validation, acceptance, goalCommand, loop }), touched: await touchedAt($, dir) }
+}
+
+async function refresh($: any, dir: string, show?: boolean): Promise<Board> {
+  const { b: parsed, touched } = await readGoal($, dir)
+  const now = await $.clock.now()
   const age = Math.max(0, now - touched)
   const active = !parsed.allDone && age < ACTIVE_MS
   const prev = await read($, board)
@@ -214,8 +276,34 @@ async function refresh($: any, dir: string, show?: boolean): Promise<Board> {
   }
   // 보낸 부탁을 받은 쪽이 다뤘으면 턴이 이어지고 있어도(골이 다시 돌아도) 남은 부탁에 답할 수 있게 한다
   const p = await read($, pending)
-  if (p?.dir === dir && handled(next, p.about, !!p.turnId)) await update($, pending, () => null)
+  if (p?.dir === dir && handled(next, p.about, !!p.turnId)) {
+    await update($, pending, () => null)
+    if (p.asks.length) await tell($, p)
+  }
   return next
+}
+
+// 맥은 한글 이름을 풀어쓴 꼴로 저장한 폴더도 모아쓴 이름으로 열어 준다. 폴더에 적힌 그대로의 경로로 부른다
+async function asStored($: any, dir: string): Promise<string> {
+  if (!dir.startsWith('/') || dir.normalize('NFC') === dir.normalize('NFD')) return dir
+  let at = ''
+  for (const name of dir.split('/').slice(1)) {
+    let real = name
+    if (name.normalize('NFC') !== name.normalize('NFD')) {
+      try {
+        const all: string[] = (await $.fs.list(at || '/')).map((x: any) => x.name)
+        real = all.includes(name) ? name : all.find(x => x.normalize() === name.normalize()) ?? name
+      } catch { /* 적은 그대로 둔다 */ }
+    }
+    at += `/${real}`
+  }
+  return at
+}
+
+// 같은 골은 늘 같은 글자로 부른다. 모아쓴 이름으로 열리면(맥) 모아쓴 꼴이다: Claude Code가 시작 폴더를 모아써서 알려 준다. 아니면 폴더에 적힌 그대로다
+async function oneName($: any, dir: string): Promise<string> {
+  const c = dir.normalize('NFC')
+  return c === dir.normalize('NFD') ? dir : (await isGoalDir($, c)) ? c : asStored($, dir)
 }
 
 async function locate($: any, arg: string): Promise<string | null> {
@@ -225,23 +313,33 @@ async function locate($: any, arg: string): Promise<string | null> {
     // `goal/`, `./goal`처럼 적어도 같은 폴더는 같은 경로로 부른다. 다르게 부르면 떠 있는 웹 보드도 위 폴더의 LOOP.md도 알아보지 못한다
     const path = want.startsWith('/') ? want : `${cwd}/${want}`
     const dir = path.startsWith('/') ? normalize(path) : path.replace(/[\\/]+$/, '')
-    return (await isGoalDir($, dir)) ? dir : null
+    const real = await oneName($, dir)
+    return (await isGoalDir($, real)) ? real : null
   }
   return (await goalDirs($, cwd))[0] ?? null
 }
 
-// 방금 돈 /goal이 어느 폴더의 골인가. own: 그 폴더의 goal-command.md에 적힌 줄 그대로다.
-// 골잡이가 만드는 줄은 골마다 거의 같고 아주 같을 수도 있어서 줄만으로는 가릴 수 없다. 이 화면에서 보낸 글(sent)의 턴이 다시 시작한 골이면
-// 그 글의 골이고, 아니면 줄이 같은 골 가운데 가장 최근에 바뀐 것이다. 줄이 같은 골이 없으면 글의 골, 그것도 없으면 가장 최근에 바뀐 골이다
+// 방금 돈 /goal이 어느 폴더의 골인가. 골잡이가 만드는 줄은 골마다 거의 같고 아주 같을 수도 있어서 줄만으로는 가릴 수 없다.
+// 보드에서 보낸 글(sent)의 턴이 다시 시작한 골이면 그 글의 골이고, 아니면 줄이 같은 안 끝난 골 가운데 이 대화가 쓴 것, 그것도 없으면 가장 최근에 바뀐 것이다. 줄이 같은 골이 없으면 글의 골, 그것도 없으면 가장 최근에 바뀐 골이다.
+// own: 그 골이 틀림없다. 줄이 같은 골이 여럿인데 그 글로도 이 대화가 쓴 것으로도 가릴 수 없으면 짐작이므로 아니다
 async function goalOf($: any, args: string, sent: string): Promise<{ dir: string | undefined; own: boolean }> {
-  const dirs = await goalDirs($, await $.session.cwd(), sent || (await read($, board))?.dir)
-  const same: string[] = []
+  sent = sent && (await oneName($, sent))
+  const near = hands && (await oneName($, hands))
+  const dirs = await goalDirs($, await $.session.cwd(), sent, seen, (await read($, board))?.dir)
+  if (!dirs.includes(sent)) sent = '' // 골 폴더가 아니거나 그사이 없어졌다
+  let same: string[] = []
   for (const d of dirs) {
-    const line = (await readText($, `${d}/goal-command.md`))?.match(/^\s*\/goal\s+(\S.*)$/m)?.[1]
-    if (line && squash(args) === squash(line)) same.push(d)
+    const body = (await readText($, `${d}/goal-command.md`))?.match(/^\s*\/goal\s+(\S[\s\S]*)$/m)?.[1]
+    if (body && [body, body.split(/\n\s*\n/)[0]!, body.split('\n')[0]!].some(x => squash(args) === squash(x))) same.push(d) // 옛 골은 여러 줄이다
   }
+  if (same.length > 1 && !same.includes(sent)) { // 다 끝난 골은 다시 돌리지 않는다
+    const open: string[] = []
+    for (const d of same) if (!(await readGoal($, d).then(x => x.b.allDone, () => false))) open.push(d)
+    if (open.length) same = open
+  }
+  if (!sent && same.includes(near)) sent = near
   const dir = same.includes(sent) ? sent : same[0] ?? (sent || dirs[0])
-  return { dir, own: !!dir && same.includes(dir) }
+  return { dir, own: !!dir && same.includes(dir) && (dir === sent || same.length === 1) }
 }
 
 // 폴더 경로 → 짧은 키 (서버 주소 파일 이름용)
@@ -259,7 +357,7 @@ async function startWeb($: any, dir: string, mode: 'auto' | 'explicit' = 'explic
   const root = $.plugin.root
   const or = (p: Promise<string | undefined>) => p.then(v => v ?? '', () => '')
   const paseo = [await or($.env.get('PASEO_AGENT_ID')), await or($.env.get('PASEO_CLI')), await or($.env.get('PASEO_AGENT_CWD'))]
-  const r = await $.process.run(['sh', `${root}/web/start.sh`, dir, root, keyOf(dir), ...paseo, mode], { timeoutMs: 15000 })
+  const r = await $.process.run(['sh', `${root}/web/start.sh`, dir, root, keyOf(dir), ...paseo, mode], { timeoutMs: 30000 })
   const m = r.stdout.match(/^URL (\S+) (reused|started)/m)
   if (m) await update($, webUrl, () => ({ dir, url: m[1] }))
   return m ? { url: m[1], reused: m[2] === 'reused' } : { error: (r.stdout + r.stderr).trim().slice(0, 800) }
@@ -269,22 +367,43 @@ async function isPaseo($: any): Promise<boolean> {
   try { return !!(await $.env.get('PASEO_AGENT_ID')) } catch { return false }
 }
 
-// Paseo가 모든 에이전트에 붙이는 `paseo` MCP로 브라우저 탭을 연다. 같은 주소 탭이 있으면 그대로, 옛 playmaker 탭이면 주소만 옮긴다
-async function openPaseoTab($: any, url: string): Promise<'opened' | 'moved' | 'exists' | 'failed'> {
+// 그 주소에 떠 있는 보드의 골 폴더. 꺼졌으면 빈 문자열
+async function boardAt($: any, url: string): Promise<string> {
+  try { return JSON.parse((await $.process.run(['curl', '--noproxy', '*', '-fsS', '--max-time', '3', `${url}api/health`], { timeoutMs: 5000 })).stdout).dir ?? '' } catch { return '' }
+}
+
+// Paseo가 모든 에이전트에 붙이는 `paseo` MCP로 브라우저 탭을 연다. 같은 주소 탭이 있으면 그대로 두고, 꺼진 보드나 이 골의 옛 보드가 남은 탭이면 주소만 옮긴다.
+// 다른 골의 보드가 떠 있는 탭은 빼앗지 않는다. 0.3.2까지의 화면(제목이 "… — playmaker")은 주소가 같아도 다시 연다. 그 화면은 부탁을 보여 주지 못한다
+// on: 여러 컴퓨터 가운데 골라 열었으면 그 컴퓨터 이름. 다른 컴퓨터에서 보고 있으면 그 탭이 보이지 않는다
+async function openPaseoTab($: any, url: string, dir: string): Promise<{ how: 'opened' | 'moved' | 'exists' | 'failed'; on?: string }> {
+  // 거절도 오류 표시 없이 {"ok":false,…}로 온다. 열지 못했는데 열었다고 하지 않게 답을 읽는다
+  const call = async (tool: string, args: object) => {
+    const r = await $.mcp.call('paseo', tool, args)
+    const v: any = (() => { try { return JSON.parse(r.content.map((c: any) => (c.type === 'text' ? c.text : '')).join('')) ?? {} } catch { return {} } })()
+    return { ok: !r.isError && v.ok !== false, v }
+  }
   try {
-    const listed = await $.mcp.call('paseo', 'browser_list_tabs', {})
-    const text = listed.content.map((c: any) => (c.type === 'text' ? c.text : '')).join('')
-    const tabs: any[] = (() => { try { return JSON.parse(text).result?.tabs ?? [] } catch { return [] } })()
-    if (tabs.some(t => t.url === url)) return 'exists'
-    const old = tabs.find(t => /(?:^|[·—] )playmaker$/.test(t.title ?? '') && /^http:\/\/127\.0\.0\.1:\d+\//.test(t.url ?? ''))
-    if (old) {
-      const r = await $.mcp.call('paseo', 'browser_navigate', { browserId: old.browserId, url })
-      return r.isError ? 'failed' : 'moved'
+    const tabs: any[] = (await call('browser_list_tabs', {})).v.result?.tabs ?? []
+    let old = tabs.find(t => t.url === url)
+    if (old && !/— playmaker$/.test(old.title ?? '')) return { how: 'exists' }
+    for (const t of tabs) {
+      if (old) break
+      const at = /(?:^|[·—] )playmaker$/.test(t.title ?? '') && t.url?.match(/^http:\/\/127\.0\.0\.1:\d+\//)?.[0]
+      if (at && ['', dir].includes(await boardAt($, at))) old = t
     }
-    const r = await $.mcp.call('paseo', 'browser_new_tab', { url })
-    return r.isError ? 'failed' : 'opened'
+    if (old) {
+      return { how: (await call('browser_navigate', { browserId: old.browserId, url })).ok ? 'moved' : 'failed' }
+    }
+    let made = await call('browser_new_tab', { url }), on: string | undefined
+    const hosts: any[] = made.ok ? [] : made.v.error?.browserHosts ?? []
+    if (hosts.length) { // Paseo 앱이 여러 컴퓨터에 열려 있다. 보드 주소는 이 컴퓨터에서만 열리므로 이 컴퓨터의 창을 고른다
+      const name = (await $.process.run(['uname', '-n'], { timeoutMs: 3000 })).stdout.trim().replace(/\.local$/, '').toLowerCase()
+      const here = hosts.find(h => name && h.canOpenTabs && `${h.label ?? ''}`.toLowerCase().split(' · ')[0] === name)
+      if (here) { made = await call('browser_new_tab', { url, browserHostId: here.browserHostId }); on = here.label.split(' · ')[0] }
+    }
+    return made.ok ? { how: 'opened', on } : { how: 'failed' }
   } catch {
-    return 'failed'
+    return { how: 'failed' }
   }
 }
 
@@ -292,18 +411,18 @@ async function openPaseoTab($: any, url: string): Promise<'opened' | 'moved' | '
 async function webLine($: any, dir: string): Promise<string | null> {
   const w = await startWeb($, dir, 'explicit')
   if ('error' in w) return null
-  const tab = await openPaseoTab($, w.url)
-  if (tab === 'failed') return `보드: [${w.url}](${w.url})`
-  return `보드는 Paseo의 playmaker 탭에 있습니다 (${tab === 'opened' ? '새로 열었음' : tab === 'moved' ? '주소 갱신' : '실시간 갱신 중'}). [${w.url}](${w.url})`
+  const { how, on } = await openPaseoTab($, w.url, dir)
+  if (how === 'failed') return `보드: [${w.url}](${w.url})`
+  return `보드는 ${on ? `${on} 컴퓨터에 열린 ` : ''}Paseo의 playmaker 탭에 있습니다 (${how === 'opened' ? '새로 열었음' : how === 'moved' ? '주소 갱신' : '실시간 갱신 중'}). [${w.url}](${w.url})`
 }
 
 async function webText($: any, dir: string, paseo: boolean, mode: 'auto' | 'explicit' = 'explicit'): Promise<string> {
   const w = await startWeb($, dir, mode)
   if ('error' in w) return `웹 보기를 켜지 못했습니다.\n\n\`\`\`\n${w.error}\n\`\`\``
-  const tab = paseo ? await openPaseoTab($, w.url) : null
-  const where = tab === 'opened' ? 'Paseo 브라우저 탭에 열었습니다.'
-    : tab === 'moved' ? '기존 playmaker 탭을 이 주소로 옮겼습니다.'
-    : tab === 'exists' ? 'Paseo 브라우저 탭에 이미 열려 있습니다.'
+  const tab = paseo ? await openPaseoTab($, w.url, dir) : null
+  const where = tab?.how === 'opened' ? `${tab.on ? `${tab.on} 컴퓨터에 열린 ` : ''}Paseo 브라우저 탭에 열었습니다.`
+    : tab?.how === 'moved' ? '기존 playmaker 탭을 이 주소로 옮겼습니다.'
+    : tab?.how === 'exists' ? 'Paseo 브라우저 탭에 이미 열려 있습니다.'
     : '이 주소를 브라우저 탭으로 열어 두세요.'
   return [
     `**playmaker 웹 보기${w.reused ? ' (이미 켜져 있음)' : ''}**`,
@@ -643,10 +762,14 @@ async function workPane($: any, ui: any, b: Board, sent: Pending | null, cols: n
   )
 }
 
+// 다른 에이전트가 Paseo로 보낸 명령에는 끝에 꼬리표가 붙는다. 폴더 경로나 골 본문으로 읽지 않게 뗀다
+const typed = (args: string) => args.replace(/<paseo-message\b[^>]*\/>/g, '').trim()
+
 // /playmaker 본체. 보드를 연 골 폴더의 스탬프(at)를 함께 돌려줘 폴링 기준을 맞춘다
 async function boardCommand($: any, e: any): Promise<{ text: string; at?: string }> {
-  const web = /^web(\s|$)/.test(e.args.trim())
-  const dir = await locate($, web ? e.args.trim().slice(3) : e.args)
+  const args = typed(e.args)
+  const web = /^web(\s|$)/.test(args)
+  const dir = await locate($, web ? args.slice(3) : args)
   if (web) {
     if (!dir) return { text: '골 폴더를 찾지 못했습니다. /playmaker web <경로>' }
     return { text: await webText($, dir, await isPaseo($)) }
@@ -710,6 +833,12 @@ export const register: Register = on => {
     return next(e)
   })
 
+  on('tool.call', { tool: ['Read', 'Write', 'Edit'] }, ($: any, e: any, next: any) => {
+    const m = e.agentId === undefined ? String(e.file_path ?? '').match(/^(\/.+)\/(goal-command|PLAN|PROGRESS)\.md$/) : null
+    if (m) { seen = m[1]!; if (e.tool !== 'Read') hands = seen } // 읽기만 한 골로는 받는 대화를 옮기지 않는다
+    return next(e)
+  })
+
   // 보낸 글로 시작한 턴이 끝나면 잠금을 푼다. 하위 에이전트의 턴과 그사이 다른 글로 시작한 턴은 세지 않는다
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
@@ -717,10 +846,12 @@ export const register: Register = on => {
       from = ''
       try {
         await update($, working, () => true)
+        from = e.text.match(/(?:^|\n)\s*\[playmaker[^\n]*\n골 폴더: (\/[^\n]+)/)?.[1]?.trim() ?? ''
         const p = await read($, pending)
         if (p && !p.turnId && squash(e.text).includes(squash(p.text))) {
           from = p.dir
-          const b = p.queued && (await read($, board))?.dir === p.dir ? await refresh($, p.dir).catch(() => null) : null
+          // 그사이 다른 골의 보드를 열어 두었어도 그 글의 골을 다시 읽는다. 하던 일이 다듬은 부탁을 받은 쪽이 다룬 것으로 세지 않게
+          const b = !p.queued ? null : (await read($, board))?.dir === p.dir ? await refresh($, p.dir).catch(() => null) : (await readGoal($, p.dir).catch(() => null))?.b ?? null
           await update($, pending, was => was && { ...was, turnId: e.turnId, about: b ? reshot(b, was.about) : was.about })
         }
       } catch { /* 잠금 표시만 영향 */ }
@@ -729,6 +860,15 @@ export const register: Register = on => {
   })
   on('turn.complete', async ($, e, next) => { if (e.agentId === undefined) await finish($, e.turnId); return next(e) })
   on('turn.abort', async ($, e, next) => { await finish($, e.turnId); return next(e) })
+
+  // 창을 닫거나 /clear로 대화가 끝나면 그 대화가 적은 쪽지를 지운다. 다시 연 창에서 제 답을 다른 창의 답으로 듣지 않게
+  on('session.end', async ($, e, next) => {
+    hands = ''
+    const r = await next(e) // 끝날 때 쓸 시간은 모든 플러그인이 나눠 쓴다. 다른 것이 먼저 끝나게 한다
+    await noting
+    await forget($, e.sessionId)
+    return r
+  })
 
   // 사람이 Esc나 패널 테두리의 ×로 닫으면 ✕ 닫기 버튼과 똑같이 입력창 위 요약 줄도 내린다
   on('ui.close', async ($, e, next) => {
@@ -746,8 +886,9 @@ export const register: Register = on => {
     if (mine) {
       // 두 번 누르면 두 번째는 버린다. 그대로 받으면 고른 답이 도로 풀리거나, 방금 열린 확인 상자의 보내기가 읽기도 전에 눌린다
       const now = await $.clock.now()
-      if (now - pressedAt < AGAIN_MS) return done
+      const again = Math.abs(now - pressedAt) < AGAIN_MS // 시계가 뒤로 가도 누름을 계속 버리지 않게
       pressedAt = now
+      if (again) return done
     }
     if (mine && e.element === 'close') {
       // 패널을 닫고 입력창 위 요약 줄도 내린다. /playmaker로 다시 연다
@@ -805,7 +946,7 @@ export const register: Register = on => {
   on('command.run', { command: 'goal' }, async ($, e, next) => {
     const sent = from // 골이 새 턴을 시작하면 지워지므로 먼저 적어 둔다
     const r = await next(e)
-    const args = e.args.trim()
+    const args = typed(e.args)
     if (!args || /^(clear|stop|cancel|off|status|pause|resume)$/i.test(args)) return r
     try {
       const { dir, own } = await goalOf($, args, sent)

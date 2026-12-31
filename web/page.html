@@ -39,7 +39,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 .bar{position:sticky;bottom:0;background:var(--bg);margin:0 -4px;padding:10px 4px 14px}
 .send{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin-top:14px}.bar .send{margin-top:0}.send>span{color:var(--dim);font-size:13px;flex:1 1 220px;min-width:0}
 .b{border:1px solid var(--line2);background:none;border-radius:9px;padding:8px 15px;font-size:14px}.b.p{background:var(--btn);color:var(--btn-fg);border-color:var(--btn);font-weight:600}.b:disabled{opacity:.45;cursor:default}
-.care{border:1px solid var(--mine-line);background:var(--mine-bg);border-radius:12px;padding:12px 14px;font-size:14px}.care ul{margin:6px 0 10px;padding-left:18px}.care li b{font-weight:600}.care .b{margin-right:6px}
+.care{border:1px solid var(--mine-line);background:var(--mine-bg);border-radius:12px;padding:12px 14px;font-size:14px}.care ul{margin:6px 0 10px;padding-left:18px}.care li b{font-weight:600}.care .b{margin-right:6px}.care p{margin:10px 0 0;color:var(--dim);font-size:13px}
 .told{border:1px solid var(--line);background:var(--lane);border-radius:12px;padding:10px 14px;margin-top:20px;font-size:13.5px;color:var(--fg2);max-width:640px}.told b{font-weight:600;color:var(--fg)}
 .note{color:var(--dim);font-size:13.5px;margin:12px 2px 0}
 .steps{list-style:none;margin:0;padding:0}.st{position:relative;padding:0 0 12px 40px}
@@ -195,19 +195,19 @@ const fold=(k,byDefault)=>' data-fold="'+esc(k)+'"'+((folds[k]??byDefault)?' ope
 // ── 한눈에 ──
 function told(){ // 보낸 뒤의 안내. 끝난 것을 보지 못했으면 끝났다고 말하지 않는다
   const L=B.lock,x=L||B.ended
-  if(!x||(L?L.picks.length:x.how==='user'||Date.now()-x.endedAt>600000))return ''
+  if(!x||(L?L.picks.length&&B.openAsks.some(answered):x.how==='user'||Date.now()-x.endedAt>600000))return ''
   const to=esc(x.to)+' 대화',free='<button class="l" data-free="1">기다리지 않고 다시 보내기</button>'
   const s=x.unsure&&(L||x.how==='unknown')?unsure(x)+(L?' '+free:''):L?'답은 '+to+'에 나옵니다. 답이 끝나면 다시 보낼 수 있습니다. '+free
     :{settled:'기록에 반영됐습니다.',checked:'확인한 내용이 기록에 적혔습니다.'+(B.openAsks.length?' 남은 부탁은 한눈에 화면에 있습니다.':''),ended:to+'가 답을 마쳤습니다. 답은 그 대화에 있습니다.',failed:to+'가 오류로 멈췄습니다. 그 대화를 열어 확인해 주세요.',closed:to+'가 닫혔습니다. 답을 마쳤는지는 그 대화를 열어 확인해 주세요.',unknown:'답은 '+to+'에 나옵니다. 답이 끝났는지는 이 화면에서 알 수 없습니다.',gone:to+'가 닫혔거나 보이지 않습니다. 받을 대화를 다시 골라 주세요.'}[x.how]
   return '<div class="told" tabindex="-1">보낸 글: <b>「'+esc(x.label)+'」</b> ('+when(x.at)+'). '+s+'</div>'}
 const unsure=x=>'보냈는지 확인하지 못했습니다. '+esc(x.to)+' 대화를 열어 글이 들어가 있는지 먼저 봐 주세요. 없으면 다시 보내 주세요.'
 function askCards(){
-  const L=B.lock&&B.lock.picks.length?B.lock:null,mine=B.openAsks,c=L?mine.filter(answered).length:chosen().length,rest=mine.length-c
+  const mine=B.openAsks,L=B.lock&&mine.some(answered)?B.lock:null,c=L?mine.filter(answered).length:chosen().length,rest=mine.length-c
   const picked=a=>L?(L.picks.find(p=>p.id===a.id)||{}).label:pick[keyOf(a)]
   const title=L?'보낸 답 '+c+' · '+(L.unsure?'전달됐는지 확인 필요':'확인하는 중')+(rest?' / 남은 부탁 '+rest:''):'내 차례 '+mine.length
   return '<section><h2'+(L?' tabindex="-1"':' class="my"')+'>'+title+'</h2>'+mine.map((a,i)=>{const q='q'+i
-    return '<div class="ask'+(L?' sent':B.lock||busy?' wait':'')+'"><h3 id="'+q+'">'+esc(a.no+a.text)+'</h3>'+(a.why?'<p>'+esc(a.why)+'</p>':'')+(a.how?'<p class="how"><b>방법</b> '+code(a.how)+'</p>':'')+(a.common?'<p class="w">주의: '+esc(a.common)+'</p>':'')
-      +(a.answers.length?'<div class="opts" role="radiogroup" aria-labelledby="'+q+'">'+a.answers.map(x=>'<label class="o"><input type="radio" name="'+esc(keyOf(a))+'" value="'+esc(x.label)+'"'+(picked(a)===x.label?' checked':'')+(B.lock||busy?' disabled':'')+'><span><b>'+esc(x.label)+'</b>'+(x.effect?'<small>'+esc(x.effect)+'</small>':'')+(x.caution&&!a.common?'<small class="w">'+esc(x.caution)+'</small>':'')+'</span></label>').join('')+'</div>'
+    return '<div class="ask'+(L?' sent':B.lock||busy?' wait':'')+'"><h3 id="'+q+'">'+esc(a.no+a.text)+'</h3>'+(a.why?'<p>'+esc(a.why)+'</p>':'')+(a.how?'<p class="how"><b>방법</b> '+code(a.how)+'</p>':'')+(a.common?'<p class="w" id="'+q+'w">주의: '+esc(a.common)+'</p>':'')
+      +(a.answers.length?'<div class="opts" role="radiogroup" aria-labelledby="'+q+'"'+(a.common?' aria-describedby="'+q+'w"':'')+'>'+a.answers.map(x=>'<label class="o"><input type="radio" name="'+esc(keyOf(a))+'" value="'+esc(x.label)+'"'+(picked(a)===x.label?' checked':'')+(B.lock||busy?' disabled':'')+'><span><b>'+esc(x.label)+'</b>'+(x.effect?'<small>'+esc(x.effect)+'</small>':'')+(x.caution&&!a.common?'<small class="w">'+esc(x.caution)+'</small>':'')+'</span></label>').join('')+'</div>'
         :'<p>고를 수 있는 답이 적혀 있지 않습니다. 대화에 직접 답해 주세요.</p>')
       +'<div class="links">'+(a.day?'<span>'+a.day+'에 물었습니다'+daysAgo(a.date)+'</span>':'')+(L?'':ask('아직 필요한지 확인해 줘',{kind:'still',n:a.n,id:a.id})+ask('쉽게 설명해 줘',{kind:'explain',n:a.n,id:a.id}))+'</div></div>'}).join('')
     +'<div class="bar">'+sendBar(L,c,rest)+'</div></section>'}
@@ -217,7 +217,8 @@ function sendBar(L,c,rest){
   if(B.lock)return '<div class="send"><button class="b p" disabled>잠시 기다려 주세요</button><span>먼저 보낸 글(「'+esc(B.lock.label)+'」)의 답이 끝나면 고를 수 있습니다. <button class="l" data-free="1">기다리지 않고 고르기</button></span></div>'
   if(busy)return '<div class="send"><button class="b p" disabled>'+(busy==='answer'?'보내는 중…':'잠시 기다려 주세요')+'</button><span>'+(busy==='answer'?where():'글을 보내는 중입니다.')+'</span></div>'
   const picks=chosen(),risky=picks.filter(a=>why(a))
-  if(care&&risky.length&&B.link)return '<div class="care" role="alert"><b>보내기 전에 한 번만 더 봐 주세요</b><ul>'+picks.map(a=>'<li>'+esc(a.no+a.text)+' <b>'+esc(pick[keyOf(a)])+'</b>'+(why(a)?'<br><span class="w">'+esc(why(a))+'</span>':'')+'</li>').join('')+'</ul><button class="b p" data-go="1">고른 답 '+c+'개 보내기</button><button class="b" data-back="1">다시 고르기</button></div>'
+  if(care&&risky.length&&B.link)return '<div class="care" role="alert"><b>보내기 전에 한 번만 더 봐 주세요</b><ul>'+picks.map(a=>'<li>'+esc(a.no+a.text)+' <b>'+esc(pick[keyOf(a)])+'</b>'+(why(a)?'<br><span class="w">'+esc(why(a))+'</span>':'')+'</li>').join('')+'</ul><button class="b p" data-go="1">고른 답 '+c+'개 보내기</button><button class="b" data-back="1">다시 고르기</button><p>'+where()+'</p></div>'
+  if(!B.openAsks.some(a=>a.answers.length))return '<div class="send"><span>'+where()+'</span></div>'
   return '<div class="send"><button class="b p" data-send="1"'+(c?'':' disabled')+'>'+(!c?'답을 골라 주세요':B.link?'고른 답 '+c+'개 보내기':'고른 답 복사')+'</button><span>'+(c&&rest?rest+'개는 답하지 않은 채로 남습니다. ':'')+where()+'</span></div>'}
 const why=a=>(a.answers.find(x=>x.label===pick[keyOf(a)])||{}).confirm||''
 function where(){return B.link?'받는 곳: '+receiver()+'. 확인과 설명도 그 대화에 나옵니다.':B.agents.length?'받을 대화가 정해지지 않았습니다. <button class="l" data-menu="1">받을 대화 고르기</button>':'연결된 대화가 없습니다. 복사해서 대화창에 붙여 넣으세요.'}
@@ -301,7 +302,7 @@ function peek(){const x=findTask(sel);if(!x){if((drafts[sel]||'').trim())paper(d
   $('pb').innerHTML='<h2 class="pt">'+esc(x.t.text)+'</h2><div class="kv"><span>상태</span><span class="v">'+ICON[x.t.state]+LABEL[x.t.state]+(x.t.inferred?' (추정)':'')+'</span><span>마일스톤</span><span class="v">'+diamond(x.m)+'M'+esc(x.m.id)+' '+esc(x.m.name)+' · '+pct(x.m)+'%</span>'
     +(x.m.purpose||x.m.scope?'<span>목적</span><span class="v">'+esc(x.m.purpose||x.m.scope)+'</span>':'')+(B.link?'<span>받는 곳</span><span class="v"><span class="dot '+esc(B.link.status)+'"></span>'+esc(B.link.name)+'</span>':'')+'</div>'
     +told()+(B.link?(B.link.status==='running'&&!B.lock?'<div class="told">받는 대화가 지금 일하는 중입니다. 보내면 하던 일 사이에 들어갑니다.</div>':''):'<div class="told">'+where()+'</div>')
-    +(B.lock&&B.lock.picks.length?'<div class="told">보내신 답을 확인하는 중입니다. 끝나면 다시 보낼 수 있습니다.</div>':'')
+    +(B.openAsks.some(answered)?'<div class="told">보내신 답을 확인하는 중입니다. 끝나면 다시 보낼 수 있습니다.</div>':'')
     +'<div class="acts">'+(a&&!answered(a)?'<button class="act first" data-glance="1">한눈에 화면에서 답하기<small>'+esc(a.text.length>24?a.text.slice(0,23)+'…':a.text)+'</small></button>':'')
     +B.actions[x.t.state].map((label,j)=>{const o={kind:'task',ms:x.m.id,i:x.i,act:j,label,on:x.t.text};return '<button class="act" data-o="'+order(o)+'"'+(B.lock||busy?' disabled':'')+'>'+esc(label)+'<small>'+(busy===JSON.stringify(o)?'보내는 중…':verb)+'</small></button>'}).join('')+'</div>'
     +'<div class="sec">직접 쓰기</div><textarea class="ta" id="ta" placeholder="이 작업에 대해 대화에 보낼 말"></textarea><div class="sendrow"><span class="hint">⌘↵ 보내기 · 어느 작업인지는 자동으로 붙습니다</span><button class="b" id="sendb"'+(B.lock||busy?' disabled':'')+'>'+(busy==='text'?'보내는 중…':verb)+'</button></div>'
@@ -317,14 +318,14 @@ function openMenu(at){const M=$('menu')
 const closeMenu=()=>$('menu').classList.add('hidden')
 
 // ── 보내기: 글은 서버가 판독기의 함수로 만든다. 연결된 대화가 없으면 같은 글을 복사한다 ──
-async function post(u,v){const r=await fetch(u,{method:'POST',headers:{'content-type':'application/json','x-playmaker-token':TOKEN},body:JSON.stringify(v)});if(r.status===403){last='';tick()}return r.json()}
+async function post(u,v){const r=await fetch(u,{method:'POST',headers:{'content-type':'application/json','x-playmaker-token':TOKEN},body:JSON.stringify(v)});if(r.status===403){last='';tick();return {error:'보내지 않았습니다. 화면 위의 안내를 봐 주세요'}}return r.json()}
 function toast(t,err){const el=$('toast');el.textContent=t;el.className='toast on'+(err?' err':'');clearTimeout(toast.h);toast.h=setTimeout(()=>el.className='toast',err?5200:2800)}
 function paper(t,say){$('paperP').textContent=say;$('paperT').value=t;$('paper').classList.remove('hidden');$('paperT').focus();$('paperT').select()}
 async function copy(t,say){try{await navigator.clipboard.writeText(t);toast(say)}catch(e){paper(t,'아래 글을 복사해서 대화창에 붙여 넣어 주세요.')}}
 async function give(o,after,quiet){if(busy)return;const was=spot(document.activeElement);busy=o.kind==='answer'?'answer':o.text!==undefined?'text':JSON.stringify(o);draw()
   try{
     if(!B.link){const r=await post('api/compose',o);if(r.error)return toast(r.error,true);await copy(r.text,'복사했습니다. 대화창에 붙여 넣어 주세요');return}
-    const r=await post('api/send',o);if(r.error){toast(r.error,true);await tick();return}
+    const r=await post('api/send',{...o,to:B.link.id});if(r.error){toast(r.error,true);await tick();return}
     if(after&&!(r.unsure&&o.text!==undefined))after();if(r.unsure)toast('보냈는지 확인하지 못했습니다. '+r.to+' 대화를 먼저 봐 주세요',true);else if(!quiet)toast(r.to+' 대화로 보냈습니다');await tick()
   }catch(e){toast('보드가 답하지 않습니다. '+(B.link?'글이 갔는지 '+B.link.name+' 대화를 먼저 봐 주세요. ':'')+howOn(),true)}finally{busy='';draw()
     if(document.activeElement===document.body&&!back(was))(screen==='work'&&sel?$('pb'):$('glance')).querySelector('[tabindex]')?.focus({preventScroll:true})}} // 누른 버튼이 사라졌으면 보낸 뒤의 안내로 옮긴다
@@ -332,15 +333,15 @@ function giveAnswers(){give({kind:'answer',picks:chosen().map(a=>({n:a.n,id:a.id
 
 // ── 그리기: 받은 내용이 달라졌을 때와 눌렀을 때만 다시 그린다. 쓰던 글, 초점, 스크롤은 그대로 둔다 ──
 // 다시 그려도 초점이 있던 버튼으로 돌아온다
-const spot=e=>!e||e===document.body?'':e.id?'#'+e.id:e.type==='radio'?'r '+e.name+' '+e.value:e.tagName==='SUMMARY'?'s '+(e.parentElement.dataset.fold||e.parentElement.id):e.tagName+JSON.stringify(e.dataset)
-function back(was){const el=was&&[...document.querySelectorAll('button,summary,input,textarea')].find(x=>spot(x)===was&&!x.disabled&&!x.closest('.hidden'));if(el)el.focus({preventScroll:true});return el||null}
+const spot=e=>!e||e===document.body?'':e.id?'#'+e.id:e.type==='radio'?'r '+e.name+' '+e.value:e.hasAttribute('tabindex')?'t':e.tagName==='SUMMARY'?'s '+(e.parentElement.dataset.fold||e.parentElement.id):e.tagName+JSON.stringify(e.dataset)
+function back(was){const el=was&&[...document.querySelectorAll('button,summary,input,textarea,[tabindex]')].find(x=>spot(x)===was&&!x.disabled&&!x.closest('.hidden'));if(el)el.focus({preventScroll:true});return el||null}
 function draw(){if(!B||B.error)return
   for(const k in pick){const a=B.openAsks.find(x=>keyOf(x)===k);if(!a||!a.answers.some(x=>x.label===pick[k]))delete pick[k]}
   if(care&&!chosen().some(a=>why(a)))care=false
   const f=document.activeElement,was=spot(f),at=f&&f.id==='ta'?[f.selectionStart,f.selectionEnd]:null,y=scrollY
   document.title=B.name+' · playmaker';$('name').textContent=B.name
   $('mineN').textContent=B.openAsks.filter(a=>!answered(a)).length||''
-  $('vGlance').classList.toggle('on',screen==='glance');$('vWork').classList.toggle('on',screen==='work');$('glance').classList.toggle('hidden',screen!=='glance');$('work').classList.toggle('hidden',screen!=='work')
+  for(const [id,s] of [['vGlance','glance'],['vWork','work']]){$(id).classList.toggle('on',screen===s);$(id).setAttribute('aria-pressed',screen===s)}$('glance').classList.toggle('hidden',screen!=='glance');$('work').classList.toggle('hidden',screen!=='work')
   $('board').classList.toggle('hidden',view!=='board');$('list').classList.toggle('hidden',view!=='list');$('vBoard').classList.toggle('on',view==='board');$('vList').classList.toggle('on',view==='list');$('vDone').classList.toggle('on',open);$('vDoneT').textContent=open?'완료 접기':'완료 펼치기'
   if(screen==='glance')glance();else work()
   if(document.activeElement===f||!f)return
@@ -355,7 +356,9 @@ async function tick(){let t
     if(b.dir===DIR){try{sessionStorage.setItem('pm_keep',JSON.stringify({screen,sel,drafts,pick}))}catch(e){}location.reload()}else offline('이 골의 보드는 꺼졌습니다. '+howOn())
     return}
   if(b.error){offline(b.error);return}
-  offline('');B=b
+  offline('')
+  if(care&&(B.link||{}).id!==(b.link||{}).id){care=false;toast('그사이 받는 곳이 바뀌었습니다. 받는 곳을 보고 다시 눌러 주세요',true)} // 바뀐 줄 모르고 확인 상자의 보내기를 누르지 않게
+  B=b
   if(keep){({screen,sel}=keep);Object.assign(drafts,keep.drafts);Object.assign(pick,keep.pick);keep=null;if(sel)$('peek').classList.add('on')}
   draw()}
 
@@ -375,7 +378,7 @@ document.addEventListener('click',e=>{
   if(d.send){if(B.link&&chosen().some(a=>why(a))){care=true;draw();return document.querySelector('[data-back]')?.focus()}return giveAnswers()}
   if(d.go)return e.detail>1?undefined:giveAnswers() // "보내기"를 두 번 누르면 둘째 누름이 방금 뜬 확인 상자의 이 버튼에 닿는다
   if(d.back){care=false;draw();return document.querySelector('.opts input:checked')?.focus()}
-  if(d.free)return void post('api/unlock',{}).then(tick)
+  if(d.free)return void post('api/unlock',{}).then(tick).then(()=>{if(document.activeElement===document.body)document.querySelector('.opts input:not([disabled])')?.focus({preventScroll:true})})
   if(d.k)return openPeek(d.k)
   if(d.f){filter=d.f;return draw()}
   if(d.glance||b.id==='go'||b.id==='vGlance'){closePeek();screen='glance';draw();return scrollTo(0,0)}

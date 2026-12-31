@@ -63,14 +63,14 @@ Para que el tablero no se abra al iniciar la sesión, define `PLAYMAKER_AUTO_OPE
 [고른 답 1개 보내기] 이 대화로 보냅니다.
 ```
 
-Las etiquetas propias del tablero están en coreano (한눈에 = de un vistazo, 작업판 = tablero de tareas, 내 차례 = tu turno, 고른 답 보내기 = enviar las respuestas elegidas, 어디까지 왔나 = cuánto se ha avanzado, 다 되면 = cuando esté terminado). Las peticiones, las respuestas y los nombres de las etapas se muestran tal como están en tu carpeta de objetivo, en cualquier idioma.
+Las etiquetas propias del tablero están en coreano (한눈에 = de un vistazo, 작업판 = tablero de tareas, 내 차례 = tu turno, 고른 답 보내기 = enviar las respuestas elegidas, 어디까지 왔나 = cuánto se ha avanzado, 다 되면 = cuando esté terminado). Las peticiones, las respuestas y los nombres de las etapas se muestran tal como están en tu carpeta de objetivo, en cualquier idioma. El mensaje que el tablero envía a la sesión también está en coreano, con una línea que pide a la IA que responda en el idioma que vienes usando.
 
 - **Tu turno va primero.** Las dos líneas de arriba dicen cuántas etapas están terminadas y si hay algo esperando tu respuesta. Solo dicen lo que se ha contado, nunca «ya casi está».
 - **Responde pulsando.** Cada petición que la IA dejó al detenerse muestra por qué importa, cómo hacerlo, las respuestas que puedes elegir con lo que pasa con cada una, y el día en que se preguntó. Elige varias y envíalas juntas; entran directamente en esta sesión.
 - **Una comprobación más para las respuestas difíciles de deshacer.** Si una respuesta cuesta dinero, sale hacia otras personas o no se puede revertir, el tablero enumera todo lo que vas a enviar y pregunta una vez más.
-- **Bloqueado mientras se atiende tu respuesta.** No se envía nada nuevo hasta que la IA la atiende, así no se acumulan instrucciones contradictorias. El bloqueo se abre cuando la IA actualiza los registros: las peticiones resueltas desaparecen y las aplazadas se quedan con el día en que las aplazaste. También puedes elegir no esperar.
+- **Bloqueado mientras se atiende tu respuesta.** No se envía nada nuevo hasta que la IA la atiende, así no se acumulan instrucciones contradictorias. El bloqueo se abre cuando la IA actualiza los registros: las peticiones resueltas desaparecen y las aplazadas se quedan con el día en que las aplazaste. También puedes elegir no esperar. Si tienes el mismo objetivo abierto en dos ventanas, responde solo en una.
 - **Pregunta si tienes dudas.** Pulsa **쉽게 설명해 줘** (explícamelo fácil) o **아직 필요한지 확인해 줘** (comprueba si todavía hace falta) y la IA responde en la sesión.
-- **Cuánto se ha avanzado.** Las etapas aparecen en orden y por su nombre; pulsa una para desplegar su descripción y sus tareas.
+- **Cuánto se ha avanzado.** Las etapas aparecen en orden y por su nombre; pulsa una para desplegar su descripción y sus tareas. En un panel estrecho aparecen debajo de tus peticiones.
 - **Cuando nada se mueve.** Si el objetivo aún no ha empezado, o sus registros llevan un rato sin cambiar, el tablero te dice qué escribir en la conversación para que avance.
 - **Objetivos sin peticiones escritas.** Si solo hay una nota que dice que el trabajo está bloqueado, aparece como **확인이 필요한 기록** (una nota por revisar), con un botón que pide a la IA que la investigue y la explique con palabras sencillas.
 - **Cuando todo está terminado**, solo quedan las cosas que vale la pena ver con tus propios ojos, cada una con un botón que pregunta cómo verlas. Si queda una comprobación que solo puedes hacer tú, el tablero la muestra primero y no da el objetivo por terminado.
@@ -125,9 +125,9 @@ El comando también devuelve un resumen en texto, así que sirve donde no se pue
 ## Requisitos
 
 - [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.295+** (mods), en la terminal o en la pestaña Code de la app de escritorio
-- En la terminal, el panel se acopla junto a la conversación en `/tui fullscreen` con 110+ columnas; si no, se abre sobre el prompt
-- En los hosts que no dibujan paneles (Paseo, `claude -p`, el chat de VS Code, sesiones en la nube) `/playmaker` responde con un resumen en texto, y `/playmaker web` sirve el mismo tablero como página web local (solo 127.0.0.1, se actualiza cada 2 segundos, requiere Node 22.18+)
-- **Paseo:** playmaker detecta que se ejecuta en Paseo, arranca el tablero web cuando hay un objetivo en curso y lo abre como pestaña del navegador de Paseo (la reutiliza después; basta con moverla una vez a una división a la derecha). Las respuestas van a la sesión que abrió el tablero; pulsa **받는 곳** (destinatario) para elegir otra
+- En la terminal, el panel se acopla junto a la conversación en `/tui fullscreen` con 110+ columnas; si no, se abre sobre el prompt. Para abrirse por sí solo necesita 144+ columnas la primera vez; después de abrirlo una vez con `/playmaker`, bastan 110
+- En los hosts que no dibujan paneles (Paseo, `claude -p`, sesiones en la nube, la extensión de VS Code anterior a 2.1.299) `/playmaker` responde con un resumen en texto, y `/playmaker web` sirve el mismo tablero como página web local (solo 127.0.0.1, se actualiza cada 2 segundos, requiere Node 22.18+). En un ordenador compartido por varias cuentas, quienes usen las otras cuentas también pueden abrir esa dirección y enviar respuestas mientras el tablero web esté en marcha
+- **Paseo:** playmaker detecta que se ejecuta en Paseo, arranca el tablero web cuando hay un objetivo en curso y lo abre como pestaña del navegador de Paseo (la reutiliza después; basta con moverla una vez a una división a la derecha). Las respuestas van a la sesión que abrió el tablero o, si reanudas este objetivo con `/goal` en otra sesión, a esa; pulsa **받는 곳** (destinatario) para elegir otra
 - **Codex:** no hay panel, así que el mismo tablero se abre como página web local. Pide a Codex que abra el tablero y te dará la dirección; las respuestas que elijas van a esa conversación de Codex. El tablero sigue activo mientras esa conversación esté abierta
 - En la terminal, los clics del ratón funcionan en `/tui fullscreen`; si no, pulsa Ctrl+X y luego Tab para entrar en el panel y usa las flechas y Enter
 

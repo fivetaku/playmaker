@@ -27,29 +27,46 @@ const H = {
   planTitle: /^#\s+(.+?)\s*$/,
   asks: /^##\s*(?:부탁|Requests)\s*$/,
   checks: /^##\s*(?:사람 확인 항목|Human Checks)\s*$/,
-  // 모르는 표시(`[~]` 미룸 등)가 붙은 일도 안 끝난 일로 읽는다. 빼 버리면 남은 일이 있는데 다 끝났다고 하게 된다
-  checkbox: /^\s*[-*]\s*\[([ xX✓>!~?/*-])\]\s*(?:\**(M\d+[a-z]?-T\d+)\**\s*[:：]\s*)?(.+?)\s*$/,
+  // 모르는 표시(`[~]` 미룸, 작업 번호가 붙은 `[보류]` 등)가 붙은 일도 안 끝난 일로 읽는다. 빼 버리면 남은 일이 있는데 다 끝났다고 하게 된다.
+  // 하지 않기로 한 일(`[취소] M1-T2: …`)과 번호 뒤에 쌍점이 없는 메모(`[참고] M1-T1 결과는 …`)는 일로 세지 않는다.
+  // 뺄지 아직 묻는 표시(`[취소 여부 확인 필요]`)와, 쌍점이 없어도 남은 일이 분명한 표시(`[보류] M1-T2 …`)는 센다
+  checkbox: /^\s*(?:[-*+]|\d+[.)])\s*\[\s*([xX✓>!~?/*-]?|(?!(?:취소|제외|폐기|불필요|생략|[Nn]\/[Aa]|[Ss]kip|[Dd]rop|[Cc]ancel)(?!할지|할까|한지|\s*(?:여부|대기|예정|검토|요청|가능\s*\?|pending|\?)))[^[\]]{1,40}(?=\]\s*\**M\d+[a-z]?-T\d+\**\s*[:：])|(?:보류|대기|진행|중단|막힘|[Bb]locked|WIP|[Pp]ending|[Oo]n hold)[^[\]]{0,30}(?=\]\s*\**M\d+[a-z]?-T\d))\s*\]\s*(?:\**(M\d+[a-z]?-T\d+)\**\s*[:：]\s*)?(.+?)\s*$/,
   // 골잡이가 새로 만든 골은 "마일스톤 1 시작 전"이라고 적는다. 이름이 나왔어도 하는 중이 아니다
   notYet: /시작\s*전|시작하지\s*않|not\s+(?:yet\s+)?started|before\s+(?:the\s+)?start|開始前|未開始|未开始|尚未开始/i,
   waitWords: /대기|동석|사람\s*(?:측정|확인|판단|증거)|blocked|waiting|on hold|needs? (?:human|user)/i,
 }
 
-const MARK: Record<string, TaskState> = { ' ': 'todo', '>': 'doing', x: 'done', X: 'done', '✓': 'done', '!': 'waiting' }
+const MARK: Record<string, TaskState> = { '>': 'doing', x: 'done', X: 'done', '✓': 'done', '!': 'waiting' }
+// 네 가지 밖의 표시는 끝났다는 뜻이 분명할 때만 끝난 일이다. `[완료 12/31]`과 `[v]`는 끝난 일이고 `[완료 대기]`와 `[완료 80%]`는 아니다
+const ENDED = /^(?:(?:완료|끝|통과|done|complete|済|✅|✔|☑)(?!.*(?:(?<![오이안사운버완충발회])전(?!체|부|송|달|화|환|용|문|기|산|략)|예정|대기|안\s*[됨됐돼끝함했]|않|못|아님|아직|중(?!요)|필요|남[은음았](?!\s*(?:일|작업|것|게|문제)?[이은도]?\s*없)|\?|(?<!100\s?)%|\bnot\b|\bno\b(?!\s+(?:issues?|errors?|problems?|follow))|pending))|(?:v|o|ok)$)/i
+const stateOf = (mark = ''): TaskState => MARK[mark] ?? (ENDED.test(mark) ? 'done' : 'todo')
 
-// 기록에 섞인 색 코드와 제어 문자를 뺀다. 그 글자 하나 때문에 화면이 통째로 비지 않게
-const printable = (s: string) => s.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)?/g, '').replace(/\r(?!\n)/g, '\n').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '')
+// 기록에 섞인 색 코드와 제어 문자, 눈에 보이지 않는 글자를 뺀다. 화면이 통째로 비거나, 화면에 안 보이는 말이 사람의 답에 실려 나가지 않게
+const printable = (s: string) => s.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)?/g, '').replace(/\r(?!\n)/g, '\n').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b\u202a-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e0fff}]|[\ufe00-\ufe0f]{2,}/gu, '')
 
-// 코드 펜스 밖의 줄. 한 줄에서 열고 닫은 ```는 펜스가 아니고, 닫지 않은 펜스는 없는 것으로 본다(뒤에 적힌 부탁과 막힘 줄이 통째로 사라지지 않게).
-// keep이면 들여 쓴 펜스(방법 칸에 딸린 명령)의 줄은 `명령`으로 바꿔 남긴다. 맨 앞에서 시작하는 펜스는 견본이라 늘 건너뛴다
-function outsideFences(text: string, keep = false): string[] {
-  const lines = text.split(/\r?\n/)
-  const out: string[] = []
+// 코드 펜스마다 여는 줄 번호 → 닫는 줄 번호. 한 줄에서 열고 닫은 ```는 펜스가 아니고, 닫지 않은 펜스는 없는 것으로 본다(뒤에 적힌 부탁과 막힘 줄이 통째로 사라지지 않게)
+function fences(lines: string[]): Map<number, number> {
+  const out = new Map<number, number>()
   for (let i = 0; i < lines.length; i++) {
     const open = lines[i]!.match(/^\s*(?:(`{3,})[^`]*|(~{3,}).*)$/)
     const mark = open?.[1] ?? open?.[2]
     const end = mark ? lines.findIndex((l, j) => j > i && l.trim().startsWith(mark) && !/[^`~\s]/.test(l)) : -1
-    if (end < 0) { out.push(lines[i]!); continue }
-    if (keep && /^\s/.test(lines[i]!)) out.push(...lines.slice(i + 1, end).filter(l => l.trim()).map(l => `    \`${l.trim()}\``))
+    if (end >= 0) { out.set(i, end); i = end }
+  }
+  return out
+}
+
+// 코드 펜스 밖의 줄. keep이면 부탁에 딸린 펜스(방법 칸의 명령)의 줄은 `명령`으로 바꿔 남긴다: 들여 썼거나, 들여 쓴 줄 바로 다음에 나온 것이다.
+// 그 밖에 맨 앞에서 시작하는 펜스와 부탁 묶음이 든 펜스는 견본이라 건너뛴다
+function outsideFences(text: string, keep = false): string[] {
+  const lines = text.split(/\r?\n/)
+  const blocks = fences(lines)
+  const out: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const end = blocks.get(i)
+    if (end === undefined) { out.push(lines[i]!); continue }
+    const inside = lines.slice(i + 1, end).filter(l => l.trim())
+    if (keep && (/^\s/.test(lines[i]!) || (/^\s+\S/.test(out.filter(l => l.trim()).pop() ?? '') && !inside.some(l => ASK_HEAD.test(l))))) out.push(...inside.map(l => `    \`${l.trim()}\``))
     i = end
   }
   return out
@@ -141,15 +158,16 @@ function bodyOf(lines: string[], h: Head, heads: Head[]): string[] {
   return out
 }
 
-// 단계의 한 부분만 적은 기록: 작업 하나("- M2-T1: …")이거나, 단계 번호 바로 뒤에 일부·진행이라고 적었다
+// 단계의 한 부분만 적은 기록: 작업 하나("- M2-T1: …")이거나, 단계 번호 바로 뒤에 일부·진행이라고 적었다. "진행 보드"처럼 그 말로 시작하는 단계의 이름이면 아니다
 const PART = /^[-*]\s+\**(?:M\d+[a-z]?-T\d|(?:M|마일스톤\s*|Milestone\s*)\d+[a-z]?\**\s*(?:일부|진행|part|in progress))/i
+const partOf = (l: string, m: { name: string }) => PART.test(l) && !(m.name && clean(l).replace(/^[-*]\s+(?:M|마일스톤\s*|Milestone\s*)\d+[a-z]?\s*/i, '').startsWith(m.name))
 
 // PROGRESS 완료 섹션에서 그 마일스톤을 가리키는 최상위 bullet과 하위 항목. part는 그 단계의 일 하나라도 적혀 있는가
 function doneEntry(doneText: string, m: { id: string; name: string }): { hit: boolean; part: boolean; sub: string[] } {
   const lines = doneText.split(/\r?\n/)
-  const part = lines.some(l => PART.test(l) && mentionsId(l, m.id))
+  const part = lines.some(l => partOf(l, m) && mentionsId(l, m.id))
   const i = lines.findIndex(l => {
-    if (!/^[-*]\s/.test(l) || PART.test(l)) return false
+    if (!/^[-*]\s/.test(l) || partOf(l, m)) return false
     if (mentionsId(l, m.id)) return true
     const head = clean(l.replace(/^[-*]\s+/, ''))
     return m.name.length >= 2 && head.startsWith(m.name)
@@ -232,24 +250,45 @@ function claimsAllDone(text: string, ids: string[]): boolean {
 // 다음 차례로만 말한 단계("다음: 마일스톤 3")는 지금 단계가 아니다
 const NEXT_UP = /(?:다음|next)\s*(?:단계|차례)?\s*(?:은|는)?\s*[:：(]?\s*(?:마일스톤|Milestone|M)\s*\d+[a-z]?/gi
 
+// 뒤로 미룬 일을 적는 절의 제목. 단계처럼 번호로 시작하면("3단계: 범위 밖 질문 거절하기") 단계다
+const LATER = /미룬|미룸|다음\s*골(?!목)|범위\s*밖|백로그|deferred|out of scope|next goal|backlog|future work|^##\s*(?:나중에|후속\s*(?:작업|과제|일|골)|later\b)/i
+const STEPLIKE = /^##\s*(?:제?\s*\d+\s*단계|\d+[.)]\s|(?:단계|phase|step|stage)\s*\d)/i
+// 번호가 붙었어도 미룬 일이라는 말뿐인 제목("5. 다음 골로 미룬 일", "6. 범위 밖")은 단계가 아니다
+const BARE = /^##\s*\d+[.)]\s*(?:다음\s*골(?:로|에서|에)?(?:\s*(?:미룬|할)\s*(?:일|작업|것))?|미룬\s*(?:일|작업|것)|나중에\s*할\s*(?:일|작업|것)|후속\s*작업|범위\s*밖|백로그|out of scope|deferred|next goal|backlog|future work|later)\s*(?:\([^)]*\))?\s*$/i
+// 작업 번호가 붙은 안 끝난 줄인가. 읽지 못하는 번호 모양(`M1.2-T3`)이나 쌍점 없는 줄도 본다
+const openRow = (l: string): boolean => {
+  const m = l.match(H.checkbox)
+  return m?.[2] ? stateOf(m[1]) !== 'done' : /^\s*(?:[-*+]|\d+[.)])\s*\[[^\]xX✓✅✔☑]\]\s*\**M[\w.]+-T\d/.test(l)
+}
+
 export function parseBoard(dir: string, planText: string, progressText: string): Board {
   const progress = printable(progressText)
   const lines = printable(planText).split(/\r?\n/)
   const heads = collectHeads(lines)
   const read = new Set(heads.map(h => h.id))
   const at = new Set(heads.map(h => h.line))
+  const sample = new Set<number>() // 표시법을 보여 주는 견본(코드 펜스)의 줄은 일이 아니다. 파일을 통째로 감싼 펜스는 견본이 아니다
+  const solid = lines.flatMap((l, i) => (l.trim() ? [i] : []))
+  for (const [from, to] of fences(lines)) if (from > solid[0]! || to < solid[solid.length - 1]!) for (let i = from; i <= to; i++) sample.add(i)
   // 번호 모양이 낯설거나 같은 번호가 되풀이된 제목은 아래에 안 끝난 일이 있을 때만 알린다
-  const openUnder = (i: number) => { for (const l of lines.slice(i + 1)) { if (/^##\s/.test(l)) return false; const m = l.match(H.checkbox); if (m && MARK[m[1]!] !== 'done') return true } return false }
-  // 어느 단계에도 들지 않은 안 끝난 일(작업 번호가 붙은 것)이 있으면 그 위의 ## 제목도 못 읽은 단계다
+  const openUnder = (i: number) => { for (let j = i + 1; j < lines.length && !/^##\s/.test(lines[j]!); j++) { const m = sample.has(j) ? null : lines[j]!.match(H.checkbox); if (m && stateOf(m[1]) !== 'done') return true } return false }
+  // 어느 단계에도 들지 않은 안 끝난 일(작업 번호가 붙은 것)이 있으면 그 위의 ## 제목도 못 읽은 단계다. 뒤로 미룬 일을 적은 절은 아니다
   const inStep = new Set(heads.flatMap(h => bodyOf(lines, h, heads).map((_, k) => h.line + 1 + k)))
-  const strayUnder = (i: number) => { for (let j = i + 1; j < lines.length && !/^##\s/.test(lines[j]!); j++) if (!inStep.has(j) && /^\s*(?:[-*+]|\d+[.)])\s*\[[^\]xX✓]\]\s*\**M[\w.]+-T\d/.test(lines[j]!)) return true; return false }
+  const strayUnder = (i: number) => { if (BARE.test(lines[i]!) || (LATER.test(lines[i]!) && !STEPLIKE.test(lines[i]!))) return false; for (let j = i + 1; j < lines.length && !/^##\s/.test(lines[j]!); j++) if (!inStep.has(j) && !sample.has(j) && openRow(lines[j]!)) return true; return false }
   const unread = lines.filter((l, i) => {
     const n = l.match(H.numbered)
     return !at.has(i) && ((n && !read.has(n[1]!)) || (/^##\s.*(?:마일스톤|Milestone)\s*#?\d/i.test(l) && openUnder(i)) || (/^##\s/.test(l) && strayUnder(i)))
   }).map(l => clean(l.replace(/^##\s*/, '')))
+  // 한 단계의 작업 줄. 견본의 줄은 견본 밖에 작업이 따로 있을 때만 뺀다(작업 목록을 펜스로 감싸 적은 골도 있다). 번호가 견본 밖의 작업에 바로 이어지면 견본이 아니라 작업이다
+  const rowsOf = (h: Head): RegExpMatchArray[] => {
+    const rows = bodyOf(lines, h, heads).flatMap((l, k) => { const m = l.match(H.checkbox); return m ? [{ m, shown: sample.has(h.line + 1 + k) }] : [] })
+    const no = (x: { m: RegExpMatchArray }) => (x.m[2]?.startsWith(`M${h.id}-T`) ? Number(x.m[2].split('-T')[1]) : 0)
+    const told = new Set(rows.filter(x => !x.shown).map(no))
+    return (rows.some(x => !x.shown) ? rows.filter(x => { const n = no(x); if (!x.shown) return true; if (!n || told.has(n) || !(n === 1 || told.has(n - 1))) return false; told.add(n); return true }) : rows).map(x => x.m)
+  }
   // 하다 만 단계가 있으면 그것이 지금 단계다. "현재 마일스톤" 글은 단계와 단계 사이일 때만 쓴다
   const halfway = heads.some(h => {
-    const marks = bodyOf(lines, h, heads).flatMap(l => { const m = l.match(H.checkbox); return m ? [MARK[m[1]!] ?? 'todo'] : [] })
+    const marks = rowsOf(h).map(m => stateOf(m[1]))
     return marks.some(x => x !== 'todo') && marks.some(x => x !== 'done')
   })
   const doneText = section(progress, H.done)
@@ -263,7 +302,7 @@ export function parseBoard(dir: string, planText: string, progressText: string):
     const doneWhen = clean(body.map(l => l.match(H.doneWhen)).find(Boolean)?.[1] ?? '')
     const purpose = clean(body.map(l => l.match(h.kind === 'foreign' ? H.labelled : H.purpose)).find(Boolean)?.[1] ?? '') // 틀의 첫 칸이 목적이다
     const scope = clean(body.map(l => l.match(H.scope)).find(Boolean)?.[1] ?? h.tableScope ?? '')
-    const boxes = body.map(l => l.match(H.checkbox)).filter(Boolean) as RegExpMatchArray[]
+    const boxes = rowsOf(h)
     const entry = doneEntry(doneText, h)
     const clause = currentClause(currentText, h.id)
     const progressDone = saysAllDone || entry.hit || (ALL_DONE.test(clause) && !NOT_ALL.test(clause) && !/M\d+[a-z]?-T\d|진행\s*중|대기|남았|남음|in progress|waiting|remaining/i.test(clause))
@@ -271,7 +310,7 @@ export function parseBoard(dir: string, planText: string, progressText: string):
     const clauseWaiting = progressCurrent && H.waitWords.test(clause)
 
     if (boxes.length) {
-      const tasks: Task[] = boxes.map(b => ({ id: b[2], text: clean(b[3]), state: MARK[b[1]] ?? 'todo', inferred: false }))
+      const tasks: Task[] = boxes.map(b => ({ id: b[2], text: clean(b[3]), state: stateOf(b[1]), inferred: false }))
       const all = tasks.every(t => t.state === 'done')
       const started = tasks.some(t => t.state !== 'todo')
       const status = all ? 'done' : started || (progressCurrent && !halfway) ? 'current' : 'todo'
@@ -322,8 +361,8 @@ export function readBoard(dir: string, f: Files): Board {
   if (f.loop) b.loop = f.loop
   b.checks = parseChecks(f.validation ?? '')
   b.goalCommand = /^\s*\/goal\s+\S/m.test(f.goalCommand ?? '')
-  // acceptance.json: 없으면 아무것도 안 붙이고, 못 읽는 형식이면 경고 표시만 붙인다
-  if (f.acceptance !== undefined) {
+  // acceptance.json: 없으면 아무것도 안 붙이고, 못 읽는 형식이면 경고 표시만 붙인다. 빈 목록은 셀 기준이 없는 것이다(하나뿐인 기준을 사람이 뺐다)
+  if (f.acceptance !== undefined && !/^\ufeff?\s*\[\s*\]\s*$/.test(f.acceptance)) {
     const a = parseAcceptance(f.acceptance)
     if (a) b.acceptance = a
     else b.acceptanceInvalid = true
@@ -396,7 +435,7 @@ function askState(text: string, asks: Ask[]): 'open' | 'done' | null {
   const hit = asks.filter(a => ids.includes(a.id))
   if (hit.some(a => a.open)) return 'open'
   // "Q1 답대로 바꿨지만 결제가 거절됐다"는 답을 받은 뒤에 새로 멈춘 것이다
-  return hit.length === 0 || /^\s*[[(]?Q\d+[\s\])]*(?:의\s*)?답(?:대로|으로|을\s*받(?:았|고|은|아서))|^\s*Q\d+\s+(?:is\s+|was\s+)?answered/i.test(text) ? null : 'done'
+  return hit.length === 0 || /^\s*[[(]?Q\d+[\s\])]*(?:의\s*)?답(?:변)?(?:대로|으로|을?\s*받(?:았|고|은|아서))|^\s*Q\d+\s+(?:is\s+|was\s+)?answered/i.test(text) ? null : 'done'
 }
 
 const ASK_HEAD = /^\s{0,3}[-*]\s*\[([ xX✓>!~?/*-])\]\s*\**(Q\d+)\**(?!\d)\s*(.*)$/
@@ -432,7 +471,7 @@ export function parseAsks(progress: string): Ask[] {
       continue
     }
     if (name && cur.last === 'answers' && cur.f.answers && indent <= cur.indent) { cur.last = ''; continue } // 모르는 칸(`추천: …`)은 답이 아니다
-    if (cur.last === 'answers' && /^\s+`[^`]+`$/.test(line)) continue // 답 칸에 딸린 명령은 답이 아니다
+    if (/^(?:answers|caution)$/.test(cur.last) && /^\s+`[^`]+`$/.test(line)) continue // 답이나 주의 칸 아래의 명령과 기록은 그 칸의 글이 아니다
     const text = line.trim().replace(cur.last === 'answers' ? /^(?:[-*]|\d+[.)])\s+/ : /^[-*]\s+/, '') // 방법의 차례 번호는 남긴다
     if (cur.last === 'answers' && /^\s+(?:[-*]|\d+[.)])\s/.test(line)) cur.items.push(text) // 답을 줄마다 적은 경우
     else if (cur.last) cur.f[cur.last] = `${cur.f[cur.last]} ${text}`.trim() // 줄이 넘어간 경우
@@ -495,21 +534,28 @@ function toAnswer(s: string): Answer {
 
 // 주의 글이 어느 답을 말하는지 확실할 때만 그 답에 붙이고, 조금이라도 애매하면 모든 답에 붙인다. 틀리면 위험한 답이 확인 없이 나간다.
 // 확실하다 = ① 문장마다 이름으로 말한 답이 있고(따옴표로 묶었거나 "유료는 …"처럼 문장이 그 이름으로 시작)
-// ② 그 밖의 답은 낱말의 첫머리도 글에 나오지 않으며("보내기"와 "보내도") ③ "말고", "아니면", "지만"이나 "나중에"만처럼 다른 답을 돌려 말하는 말이 없다
-const ROUNDABOUT = /아니(?:면|고|거나|라면)|않으면|말고|외에|밖에|빼고|빼면|뺀|제외|나머지|지만|반면|except|unless|other than|\bbut\b|\bonly\b|\bwhile\b|whereas|以外/i
+// ② 그 밖의 답은 낱말의 첫머리도 글에 나오지 않으며("보내기"와 "보내도") ③ "말고", "둘 다", "지만"이나 "나중에"만처럼 다른 답을 돌려 말하는 말이 없고
+// ④ 이름으로 말한 답이 미루거나 그만두는 답뿐이지 않다(그런 답은 위험하지 않으니 나머지 글은 다른 답의 이야기다)
+const ROUNDABOUT = new RegExp([
+  '아니(?:면|고|거나|라면)|않으면|않는\\s*한|말고|외에|이외|밖에|빼고|빼면|뺀|제외|나머지|지만|반면|[와과]는?\\s*달리|[둘셋]\\s*(?:다|모두|중)|양쪽|(?:어느|어떤|두|다른)\\s*(?:쪽|것|걸|답|경우|방법|가지|선택)|모든\\s*(?:답|경우|방법|선택)|아닌\\s*(?:답|쪽|것|걸|경우|선택)|(?:상관|관계)\\s*없이|어떻게\\s*하(?:든|시든)|무엇이든|뭐든|,\\s*모두\\s|(?:무엇을|뭘|뭐를)\\s*(?:고르|골라|선택)|[첫두세]\\s*번째',
+  '(?:(?:고|며|으나),?|,)\\s+(?:[^\\n.!?。]*\\s)?(?!\\S*(?:화|측|표|장|전|라|(?:되돌리|돌려받으|환불받으|되찾으|복구하)려)면[\\s,])[가-힣]+면(?=[\\s,])', // "보관"은 돈이 들고, 지우면 되돌릴 수 없습니다
+  '\\b(?:except|unless|other than|apart from|but|only|while|whereas|both|either|unlike|whichever|whatever|regardless|no matter|otherwise|everything else|the rest|(?:any|every) way|(?:any|all|every) (?:answers?|options?|choices?|cases?)|any of|all of (?:them|these|those)|(?:the|all) (?:two|three|four)|do(?:ing)? nothing|not (?:pick|choos|select)\\w*|other (?:answer|option|choice|one)s?|the others?)\\b',
+  '以外|限り|どちら|どれ|どの|両方|いずれ|(?:すべて|全て)の(?:答え|場合|選択)|しないと|无论|無論|不管|哪|两[个者种]|兩[個者種]|都无|都無|否则|否則|\\b(?:ambas|ambos|las dos|los dos|cualquiera?|salvo|excepto|pero|solo|a menos)\\b',
+].join('|'), 'i')
+const HOLDS = /나중|아직|미루|보류|아니|않|그대로|^(?:다음에|취소|그만|멈|거절|안\s|やめ|キャンセル|取消|停)|^(?:cancel|stop|wait|hold)\b|later|not (?:yet|now)|skip|\bno\b|後で|あとで|まだ|いいえ|しない|以后|稍后|暂|不|más tarde|luego/i
 function withCaution(answers: Answer[], caution: string): Answer[] {
   if (!caution || NOTHING.test(caution)) return answers
   let left = caution
   // 긴 이름부터 지운다: "공개하지 않기"가 "공개"로도 세어지지 않게
   const named = new Set([...answers].sort((a, b) => b.label.length - a.label.length).filter(a => {
     const label = a.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const hit = new RegExp(`["“”'‘’「『\`]${label}["“”'‘’」』\`]|(?:^|[.!?]\\s+)${label}(?:(?:은|는|이|가|을|를)(?![가-힣])|\\s*[:：]|\\s*—)`).test(left)
+    const hit = new RegExp(`["“”'‘’「『\`]${label}["“”'‘’」』\`]|(?:^|[.!?]\\s+|[。！？]\\s*)${label}(?:(?:은|는|이|가|을|를)(?![가-힣])|\\s*[:：]|\\s*—)`).test(left)
     if (hit) left = left.split(a.label).join('\n')
     return hit
   }))
   const hinted = (a: Answer) => left.includes(a.label) || (a.label.match(/[가-힣]{2,}|[A-Za-z]{3,}|[\u3040-\u30ff\u4e00-\u9fff]{2,}/g) ?? [])
     .some(w => (/[A-Za-z]/.test(w) ? new RegExp(`\\b${w.slice(0, 4)}`, 'i').test(left) : left.includes(w.slice(0, 2))))
-  const sure = !ROUNDABOUT.test(caution) && !/\n["”'’」』`]?만/.test(left) && answers.every(a => named.has(a) || !hinted(a)) && caution.split(/[.!?。]\s+/).filter(s => /\S/.test(s)).every(s => [...named].some(a => s.includes(a.label)))
+  const sure = !ROUNDABOUT.test(left) && !/\n["”'’」』`]?만/.test(left) && [...named].some(a => !HOLDS.test(a.label)) && answers.every(a => named.has(a) || !hinted(a)) && caution.split(/[.!?]\s+|[。！？;；]\s*/).filter(s => /\S/.test(s)).every(s => [...named].some(a => s.includes(a.label)))
   return answers.map(a => (!sure || named.has(a) ? { ...a, caution } : a))
 }
 
@@ -520,6 +566,9 @@ export function commonCaution(a: Ask): string {
   return a.answers.length > 1 && a.answers.every(x => x.caution === first) ? first : ''
 }
 
+// "(완료를 막음)". 전각 괄호나 줄표로 적은 것도 받는다
+const BLOCKS = /\s*(?:[(（]\s*(?:완료를\s*막음|blocks\s+completion)[^)）]*[)）]|[—–-]\s*(?:완료를\s*막음|blocks\s+completion)\s*[.。]?\s*$)/i
+
 // VALIDATION.md의 사람 확인 항목. 체크칸이나 H 번호가 있는 줄만 항목이고, 안내 글과 "없음", 범위 밖으로 미룬 것은 건너뛴다
 export function parseChecks(validationText: string): Check[] {
   const validation = printable(validationText)
@@ -529,8 +578,8 @@ export function parseChecks(validationText: string): Check[] {
     const m = l.match(/^\s*[-*]\s*(?:\[([ xX✓>!~?/*-])\]\s*)?(?:\**(H\d+[a-z]?)\**(?:\s*[:：.—–-])?\s+)?(.+?)\s*$/)
     if (!m || (m[1] === undefined && !m[2])) return []
     const said = m[3] ?? ''
-    const blocks = /\((?:완료를 막음|blocks completion)\)/i.test(said)
-    const text = clean(said.replace(/\((?:완료를 막(?:음|지 않음)|(?:blocks|does not block) completion)\)/gi, ''))
+    const blocks = BLOCKS.test(said)
+    const text = clean(said.replace(BLOCKS, '').replace(/\((?:완료를 막지 않음|does not block completion)\)/gi, ''))
     return !text || /^\(?(?:없음|none)\)?\.?$/i.test(text) || /^(?:범위 밖으로 미룸|deferred|out of scope)/i.test(text) ? [] : [{ id: m[2] ?? '', text, done: /[xX✓]/.test(m[1] ?? ''), blocks }]
   })
 }
@@ -538,7 +587,7 @@ export function parseChecks(validationText: string): Check[] {
 // 읽을 수 없는 JSON·배열이 아님·빈 배열이면 null(조용히 무시). passes가 true인 항목만 통과로 센다
 export function parseAcceptance(text: string): { passed: number; total: number } | null {
   try {
-    const data = JSON.parse(text)
+    const data = JSON.parse(text.replace(/^\ufeff/, '')) // 윈도 도구가 맨 앞에 붙이는 안 보이는 표시
     if (!Array.isArray(data) || data.length === 0) return null
     return { passed: data.filter(x => x && typeof x === 'object' && x.passes === true).length, total: data.length }
   } catch {
@@ -556,7 +605,8 @@ const UNREAD_CRITERIA = '완료 기준을 몇 개 통과했는지 읽지 못했�
 // 첫 화면에 띄울 경고: 읽지 못한 단계 제목, 끝났다는데 남은 일이 있는 단계, 단계가 다 끝났는데 읽지 못한 완료 기준. 무엇을 하면 되는지까지 적는다
 export function warnings(b: Board): string[] {
   const lost = b.unread.length ? `읽지 못한 단계가 ${b.unread.length}개 있습니다: ${b.unread.join(', ')}.` : b.milestones.length ? '' : '단계를 하나도 찾지 못했습니다.'
-  return [...(lost ? [`${lost} 대화에 "PLAN.md 단계 제목을 '## 마일스톤 1: 이름' 모양으로 고쳐 줘"라고 적어 주세요.`] : []), ...b.mismatch, ...(b.acceptanceInvalid && stepsDone(b) ? [UNREAD_CRITERIA] : [])]
+  const fix = `PLAN.md 단계 제목을 '## 마일스톤 1: 이름' 모양으로 고쳐 줘${b.unread.length ? ". 단계가 아닌 제목이면 '마일스톤'이라는 말과 그 아래 작업 번호(M3-T1 같은 것)를 빼 줘" : ''}`
+  return [...(lost ? [`${lost} 대화에 "${fix}"라고 적어 주세요.`] : []), ...b.mismatch, ...(b.acceptanceInvalid && stepsDone(b) ? [UNREAD_CRITERIA] : [])]
 }
 
 // 작업판에만 더 띄우는 것
@@ -722,19 +772,22 @@ export type Order =
 /** text: 보낼 글 · label: 화면에 남길 이름 · asks: 이 글로 답한 부탁 번호 · task: 이 글이 붙은 작업 · about: 이 글이 다루는 부탁의 지금 모습(번호가 비면 기록 전체) */
 export type Letter = { text: string; label: string; asks: string[]; task: string; about: { id: string; was: string }[] }
 
-// 부탁이 화면에 보인 모습: 질문, 답과 고르면 생기는 일, 주의. 이 가운데 하나라도 달라지면 골라 둔 답을 버리고, 이미 눌렀으면 보내지 않는다
-export const face = (a: Ask): string => JSON.stringify([a.text, a.answers, a.unsure])
+// 부탁이 화면에 보인 모습: 질문, 방법, 답과 고르면 생기는 일, 주의. 이 가운데 하나라도 달라지면 골라 둔 답을 버리고, 이미 눌렀으면 보내지 않는다
+export const face = (a: Ask): string => JSON.stringify([a.text, a.how, a.answers, a.unsure])
 
 const snap = (a: Ask) => ({ id: a.id, was: JSON.stringify(a) })
 const snapAll = (b: Board) => ({ id: '', was: JSON.stringify(records(b)) })
 
 // 받은 쪽이 이 글을 다뤘는가: 부탁이 풀렸거나, 왜 아직인지 적혀 글이 달라졌다. 부탁이 잠시 안 보이는 것(기록을 다시 쓰는 중)은 다룬 것이 아니다.
-// started: 글이 전해졌는가. 아직 차례를 기다리는 글이면, 달라진 것은 하던 일이 부탁을 다듬은 것이므로 풀린 것만 센다
-export function handled(b: Board, about: Letter['about'], started = true): boolean {
+// started: 글이 전해졌는가. 아직 차례를 기다리는 글이면(false), 달라진 것은 하던 일이 부탁을 다듬은 것이므로 풀린 것만 센다.
+// 알 수 없으면(null) 날짜가 새로 적힌 것까지 센다. 받은 쪽은 아직인 까닭을 날짜와 함께 적는다
+export function handled(b: Board, about: Letter['about'], started: boolean | null = true): boolean {
+  const waits = (a: Ask, was: string) => (started ? JSON.stringify(a) === was : a.open && !(started === null && dates(JSON.stringify(a)) > dates(was)))
   return about.length > 0 && !b.blank && about.every(p => (p.id
-    ? b.asks.some(a => a.id === p.id) && !b.asks.some(a => a.id === p.id && (started ? JSON.stringify(a) === p.was : a.open))
-    : started && JSON.stringify(records(b)) !== p.was))
+    ? b.asks.some(a => a.id === p.id) && !b.asks.some(a => a.id === p.id && waits(a, p.was))
+    : started !== false && JSON.stringify(records(b)) !== p.was))
 }
+const dates = (s: string): number => s.match(/\d{4}-\d{2}-\d{2}|\d{4}\s*[.\/년]\s*\d{1,2}\s*[.\/월]\s*\d{1,2}|\d{1,2}월\s*\d{1,2}일/g)?.length ?? 0
 
 // 기다리던 글이 전해진 때의 모습. 그 뒤에 달라진 것부터 받은 쪽이 다룬 것으로 본다
 export const reshot = (b: Board, about: Letter['about']): Letter['about'] => about.map(p => {
@@ -747,7 +800,7 @@ function resumeLine(b: Board, host: Host): string {
   if (host === 'other' || !b.goalCommand) return '남은 작업이 있으면 PLAN.md의 다음 작업부터 이어서 해 주세요.'
   return host === 'codex'
     ? '남은 작업이 있으면 골 폴더 goal-command.md에서 맨 앞의 `/goal `만 뺀 본문으로 create_goal을 불러 골을 다시 시작하고 끝까지 이어 가 주세요. 그 도구가 없으면 같은 본문대로 바로 이어서 해 주세요.'
-    : '남은 작업이 있으면 골 폴더 goal-command.md의 `/goal` 줄을 답의 마지막 문단에 그대로 적어 골을 다시 시작해 주세요.'
+    : '남은 작업이 있으면 골 폴더 goal-command.md에 지금 적힌 `/goal` 줄을 답의 마지막 문단에 그대로 적어 골을 다시 시작해 주세요.'
 }
 
 const LOOP_BACK = ' 풀렸으면 LOOP.md의 `status`도 `active`로 되돌리고, 골이 다 끝나면 `done`으로 바꿔 주세요.'
@@ -758,6 +811,8 @@ const STILL = (b: Board, host: Host) => [
   '아직 필요하면 표시를 그대로 두고, 제가 무엇을 하거나 정하면 되는지 쉬운 말로 짧게 다시 알려 주세요. 제 대신 정하거나 실행하지 마세요.',
 ].join('\n')
 
+const folder = (b: Board) => `골 폴더: ${b.dir.replace(/[\r\n]+/g, ' ')}` // 폴더 이름에 든 줄바꿈이 새 문장처럼 읽히지 않게
+
 const askAt = (b: Board, n?: number, id?: string): Ask | undefined =>
   n !== undefined && b.asks[n]?.open && b.asks[n].id === id ? b.asks[n] : b.asks.find(a => a.open && a.id === id)
 
@@ -766,8 +821,21 @@ export function whyConfirm(a: Ask, label: string): string {
   return a.unsure ? '이 부탁에는 주의할 점이 적혀 있지 않습니다. 되돌리기 어려운 일인지 한 번 더 봐 주세요.' : a.answers.find(x => x.label === label)?.caution ?? ''
 }
 
+// 보내는 글은 한국어다. 한국어가 아닌 골이면 쓰던 언어로 답해 달라는 줄을 붙인다. 붙이지 않으면 AI가 한국어로 답하기 시작한다.
+// 영어로 적은 골에도 한국어 이름이 섞일 수 있어, 글자 다섯에 하나는 넘게 한국어일 때만 한국어 골로 본다
+const korean = (b: Board) => {
+  const said = [b.name, b.goal, ...b.milestones.flatMap(m => [m.name, ...m.tasks.map(t => t.text)]), ...b.asks.map(a => a.text)].join(' ')
+  return (said.match(/[가-힣]/g)?.length ?? 0) * 5 > (said.match(/\p{L}/gu)?.length ?? 0)
+}
+
 export function compose(b: Board, o: Order, host: Host): Letter | { error: string } {
-  const head = (title: string, ...lines: string[]) => [`[playmaker] ${title}`, `골 폴더: ${b.dir}`, ...lines.filter(Boolean)].join('\n')
+  const made = letter(b, o, host)
+  return 'error' in made || korean(b) ? made : { ...made, text: `${made.text}\n\nPlease reply in the language I have been using in this conversation, and keep the goal files in the language they are written in.` }
+}
+
+function letter(b: Board, o: Order, host: Host): Letter | { error: string } {
+  // 옮겨 적은 글(질문, 답, 기록)은 목록 줄로 적는다. 그 안의 낱말("캘린더에 추가해도 될까요?")을 새 요청으로 읽고 상관없는 스킬을 부르지 않게
+  const head = (title: string, ...lines: string[]) => [`[playmaker] ${title}`, folder(b), ...lines.filter(Boolean).map(l => `- ${l}`)].join('\n')
   if (o.kind === 'answer') {
     const picks = o.picks.map(p => ({ a: askAt(b, p.n, p.id), label: p.label }))
     if (picks.length === 0) return { error: '고른 답이 없습니다.' }
@@ -780,7 +848,7 @@ export function compose(b: Board, o: Order, host: Host): Letter | { error: strin
         head('부탁에 대한 답입니다.', ...picks.flatMap(p => [`질문: ${p.a!.id} ${p.a!.text}`, `답: ${said(p)}`])),
         [
           '먼저 이 부탁이 아직 필요한지, 답이 사실과 맞는지 확인해 주세요. 이미 풀렸으면 다시 하지 말고 표시만 정리해 주세요.',
-          `풀린 부탁은 \`[x]\`로 바꾸고, 풀린 \`BLOCKED:\` 줄은 모두 \`~~\`로 그어 주세요.${b.loop?.status === 'gate_pending' ? LOOP_BACK : ''} 안 풀린 것은 그대로 두고 무엇이 아직 안 됐는지 날짜와 함께 적어 주세요.`,
+          `풀린 부탁은 \`[x]\`로 바꾸고, 풀린 \`BLOCKED:\` 줄은 모두 \`~~\`로 그어 주세요.${b.loop?.status === 'gate_pending' ? LOOP_BACK : ''} 안 풀린 것은 그대로 두고 무엇이 아직 안 됐는지 오늘 날짜(YYYY-MM-DD)와 함께 적어 주세요.`,
           `그다음 이 부탁이 걸린 작업까지 마치고 PLAN.md 마커를 고쳐 주세요. 미루겠다는 답이면 그 부탁과 작업은 \`[!]\`로 둔 채 부탁의 이유 칸에 미룬 날짜만 덧붙이고, 마치지도 남은 작업으로 세지도 마세요. ${resumeLine(b, host)}`,
         ].join('\n'),
       ].join('\n\n'),
@@ -823,7 +891,7 @@ export function compose(b: Board, o: Order, host: Host): Letter | { error: strin
   const mine = openAsks(b).find(a => a.taskId && a.taskId === t.id)
   if (!body) return { error: '보낼 글이 비어 있습니다.' }
   return {
-    text: `[playmaker · ${taskId(m, t, o.i)}] ${t.text}\n골 폴더: ${b.dir}\n(M${m.id} ${m.name} · 지금 상태: ${STATE_LABEL[t.state]})\n\n${body === STILL_BODY ? STILL(b, host) : body}`,
+    text: `[playmaker · ${taskId(m, t, o.i)}] ${t.text}\n${folder(b)}\n(M${m.id} ${m.name} · 지금 상태: ${STATE_LABEL[t.state]})\n\n${body === STILL_BODY ? STILL(b, host) : body}`,
     label: act ? act[0] : '직접 쓴 글', asks: [], task: taskId(m, t, o.i), about: body !== STILL_BODY ? [] : [mine ? snap(mine) : snapAll(b)],
   }
 }

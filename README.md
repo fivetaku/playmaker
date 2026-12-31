@@ -63,14 +63,14 @@ To stop the board from opening at session start, set `PLAYMAKER_AUTO_OPEN=0` (`/
 [고른 답 1개 보내기] 이 대화로 보냅니다.
 ```
 
-The board's own labels are in Korean (한눈에 = at a glance, 작업판 = task board, 내 차례 = your turn, 고른 답 보내기 = send the chosen answers, 어디까지 왔나 = how far along, 다 되면 = when it is done). Requests, answers and stage names are shown as written in your goal folder, in any language.
+The board's own labels are in Korean (한눈에 = at a glance, 작업판 = task board, 내 차례 = your turn, 고른 답 보내기 = send the chosen answers, 어디까지 왔나 = how far along, 다 되면 = when it is done). Requests, answers and stage names are shown as written in your goal folder, in any language. The message the board sends to your session is in Korean too, with a line asking the AI to reply in the language you have been using.
 
 - **Your turn comes first.** The two lines at the top say how many stages are finished and whether something is waiting for your answer. They only state what was counted, never "almost there".
 - **Answer by pressing.** Each request the AI left when it stopped shows why it matters, how to do it, the answers you can pick with what each one leads to, and the day it was asked. Pick several and send them together; they go straight into this session.
 - **One more check for answers that are hard to undo.** If an answer costs money, goes out to other people or cannot be reversed, the board lists everything you are about to send and asks once more.
-- **Locked while your answer is being handled.** Nothing new is sent until the AI has dealt with it, so two contradicting instructions never pile up. The lock opens once the AI updates the records; settled requests disappear, and postponed ones stay with the day you put them off. You can also choose not to wait.
+- **Locked while your answer is being handled.** Nothing new is sent until the AI has dealt with it, so two contradicting instructions never pile up. The lock opens once the AI updates the records; settled requests disappear, and postponed ones stay with the day you put them off. You can also choose not to wait. If you keep the same goal open in two windows, answer in only one of them.
 - **Ask when unsure.** Press **쉽게 설명해 줘** (explain it simply) or **아직 필요한지 확인해 줘** (check whether this is still needed) and the AI answers in the session.
-- **How far along.** Stages are listed in order by name; press one to unfold its description and tasks.
+- **How far along.** Stages are listed in order by name; press one to unfold its description and tasks. In a narrow pane they appear below your requests.
 - **When nothing is moving.** If the goal has not started, or its records have not changed for a while, the board tells you what to type in the conversation to get it going.
 - **Goals without written requests.** If there is only a note saying the work is blocked, it appears as **확인이 필요한 기록** (a note to check), with one button that asks the AI to look into it and explain it in plain words.
 - **When everything is done**, only the things worth seeing with your own eyes remain, each with a button that asks how to look at it. If a check that only you can do is still open, the board shows that first and does not call the goal finished.
@@ -125,9 +125,9 @@ The command also returns a text summary, so it is useful where no pane can be dr
 ## Requirements
 
 - [Claude Code](https://code.claude.com/docs/en/plugins/mods/overview) **v2.1.295+** (mods), in the terminal or the desktop app's Code tab
-- The pane docks beside the transcript in `/tui fullscreen` at 110+ columns; otherwise it opens above the prompt
-- Hosts that draw no panes (Paseo, `claude -p`, the VS Code chat, cloud sessions) run mods but cannot show the pane. There `/playmaker` answers with a text summary, and `/playmaker web` serves the same board as a local web page (127.0.0.1 only, refreshes every 2 seconds, needs Node 22.18+)
-- **Paseo:** playmaker notices it runs under Paseo, starts the web board when a goal is in progress and opens it as a Paseo browser tab (reusing the tab next time; drag it to a right split once). Answers go to the session that opened the board; press **받는 곳** (recipient) to pick another one
+- The pane docks beside the transcript in `/tui fullscreen` at 110+ columns; otherwise it opens above the prompt. Opening by itself needs 144+ columns the first time; once you have opened it with `/playmaker`, 110 is enough
+- Hosts that draw no panes (Paseo, `claude -p`, cloud sessions, the VS Code extension before 2.1.299) run mods but cannot show the pane. There `/playmaker` answers with a text summary, and `/playmaker web` serves the same board as a local web page (127.0.0.1 only, refreshes every 2 seconds, needs Node 22.18+). On a computer shared by several accounts, users of the other accounts can open that address and send answers too while the web board is running
+- **Paseo:** playmaker notices it runs under Paseo, starts the web board when a goal is in progress and opens it as a Paseo browser tab (reusing the tab next time; drag it to a right split once). Answers go to the session that opened the board, or to the one that last started this goal with `/goal`; press **받는 곳** (recipient) to pick another one
 - **Codex:** there is no pane, so the same board opens as a local web page. Ask Codex to open the board and it gives you the address; the answers you pick go to that Codex conversation. The board stays up while that conversation is open
 - In the terminal, mouse clicks work in `/tui fullscreen`; otherwise press Ctrl+X then Tab to move into the pane and use arrows and Enter
 

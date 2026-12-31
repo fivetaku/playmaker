@@ -88,7 +88,54 @@ const withServer = (opts, fn) => async () => { const s = await start(opts); try 
 const free = { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '무료' }] }
 const both = { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '무료' }, { n: 1, id: 'Q2', label: '했어요' }] }
 
+// 페이지의 스크립트를 가짜 화면에서 돌린다. see: 한눈에 화면에 그려진 글, toast: 잠깐 뜨는 알림, run: 그 페이지 안에서 코드를 돌린다
+async function open(s) {
+  const script = (await (await fetch(s.url)).text()).match(/<script>([\s\S]*)<\/script>/)[1], els = {}
+  const el = id => (els[id] ??= { id, innerHTML: '', textContent: '', className: '', value: '', dataset: {}, classList: { toggle() {}, add() {}, remove() {}, contains: () => true }, setAttribute() {}, querySelector: () => null, focus() {} })
+  const document = { hidden: false, cookie: '', body: el('body'), documentElement: el('html'), activeElement: el('body'), getElementById: el, querySelectorAll: () => [], querySelector: () => null, addEventListener() {} }
+  const page = vm.createContext({
+    document, location: { search: '', href: s.url, reload() {} }, console, URLSearchParams, Date, setTimeout, clearTimeout, setInterval() {}, matchMedia: () => ({ matches: true, addEventListener() {} }), innerWidth: 1200, innerHeight: 800, scrollTo() {}, scrollY: 0, navigator: {},
+    fetch: (path, o) => fetch(new URL(path, s.url), o),
+  })
+  vm.runInContext(script, page)
+  for (let i = 0; i < 100 && !el('glance').innerHTML; i++) await wait(30)
+  return { see: () => el('glance').innerHTML, toast: () => el('toast').textContent, run: code => vm.runInContext(code, page) }
+}
+const look = async s => (await open(s)).see()
+const codex = ['--codex', '/usr/bin/true', '--thread', 'thread-1']
+
 describe('웹 보드', { concurrency: 8 }, () => {
+  test('화면: 답한 부탁이 기록에서 통째로 사라져도 잠금을 풀 길이 보이고, 새로 생긴 부탁을 보낸 것처럼 그리지 않는다', withServer({ paseo: false, extra: codex }, async s => {
+    await s.post('api/send', free)
+    const answered = await look(s)
+    assert.ok(answered.includes('보낸 답 1 · 확인하는 중 / 남은 부탁 1') && answered.includes('기다리지 않고 다시 고르기'))
+    writeFileSync(join(s.goal, 'PROGRESS.md'), '# PROGRESS\n\n## 부탁\n\n(없음)\n')
+    assert.match(await look(s), /보낸 글: <b>「무료」<\/b>.*data-free="1">기다리지 않고 다시 보내기/)
+    writeFileSync(join(s.goal, 'PROGRESS.md'), PROGRESS.replace(/- \[!\] Q1[\s\S]*?(?=- \[!\] Q2)/, ''))
+    const next = await look(s)
+    assert.ok(next.includes('내 차례 1') && next.includes('기다리지 않고 고르기'))
+    assert.ok(!next.includes('>보냈습니다<'))
+  }))
+
+  test('화면: 고를 답이 없는 부탁뿐이면 누를 수 없는 단추를 두지 않는다. 모든 답의 주의는 답 묶음에 이어 읽힌다', withServer({ progress: '# P\n\n## 부탁\n\n- [!] Q1 · M2-T1 · 2026-12-30\n  - 부탁: 주소를 적어 주세요.\n  - 주의: 없음\n' }, async s => {
+    const none = await look(s)
+    assert.ok(none.includes('대화에 직접 답해 주세요') && none.includes('받는 곳:') && !none.includes('답을 골라 주세요'))
+    writeFileSync(join(s.goal, 'PROGRESS.md'), '# P\n\n## 부탁\n\n- [!] Q1 · M2-T1 · 2026-12-30\n  - 부탁: 올릴까요?\n  - 답: 네 | 아직\n  - 주의: 되돌릴 수 없습니다.\n')
+    assert.match(await look(s), /<p class="w" id="(\w+)">주의: 되돌릴 수 없습니다\.<\/p><div class="opts" role="radiogroup" aria-labelledby="\w+" aria-describedby="\1">/)
+  }))
+
+  test('화면: 확인 상자에도 받는 곳이 나오고, 그사이 받는 곳이 바뀌면 상자를 닫고 알린다. 되돌릴 수 없는 답이 다른 대화로 가지 않게', withServer({}, async s => {
+    const p = await open(s)
+    p.run("pick[keyOf(B.openAsks[0])]='유료';care=true;draw()")
+    assert.match(p.see(), /보내기 전에 한 번만 더[\s\S]*data-go="1"[\s\S]*받는 곳: [\s\S]*골 작업 세션/)
+    await p.run('tick()')
+    assert.ok(p.see().includes('data-go="1"'), '그대로면 상자도 그대로다')
+    await s.post('api/link', { agentId: 'bbbb2222-0000', mode: 'explicit' })
+    await p.run('tick()')
+    assert.ok(!p.see().includes('data-go="1"') && p.see().includes('코덱스 세션'))
+    assert.match(p.toast(), /받는 곳이 바뀌었습니다/)
+  }))
+
   test('health: 골 폴더, 판, 받는 곳의 종류를 알려 준다', withServer({}, async s => {
     const h = await (await fetch(s.url + 'api/health')).json()
     assert.deepEqual([h.app, h.dir, h.host], ['playmaker', s.goal, 'paseo'])
@@ -116,6 +163,12 @@ describe('웹 보드', { concurrency: 8 }, () => {
     assert.notEqual(await s.raw(), a)
   }))
 
+  test('웹사이트가 화면을 겹쳐 놓지 못하고, 0.3.2의 화면이 열려 있으면 새로 고침하라고 알린다', withServer({}, async s => {
+    const policy = (await fetch(s.url)).headers.get('content-security-policy')
+    assert.match(policy, /^frame-ancestors /); assert.doesNotMatch(policy, /\*|https?:|'self'/)
+    assert.match((await s.board()).blockedGate, /새로 고침/) // 0.3.2의 화면이 위쪽 줄에 그리는 칸
+  }))
+
   test('쓰기 요청: 토큰이 없거나 다른 출처면 403', withServer({}, async s => {
     for (const path of ['api/send', 'api/compose', 'api/link', 'api/unlock', 'api/quit']) {
       assert.equal((await s.post(path, free, { 'x-playmaker-token': 'wrong' })).status, 403, path)
@@ -129,8 +182,8 @@ describe('웹 보드', { concurrency: 8 }, () => {
     const log = s.log()
     assert.ok(log.startsWith('AGENT=없음\n<aaaa1111-0000>\n<--no-wait>'))
     assert.ok(log.includes('<--behavior>\n<steer>'))
-    assert.ok(log.includes(`골 폴더: ${s.goal}\n질문: Q1 지도를 유료로 쓸까요, 무료로 쓸까요?\n답: 무료 (하루 1,000번까지)\n질문: Q2 번호를 넣어 주세요.\n답: 했어요 (확인하고 이어 갑니다)`))
-    assert.ok(log.includes('goal-command.md의 `/goal` 줄을 답의 마지막 문단에'))
+    assert.ok(log.includes(`골 폴더: ${s.goal}\n- 질문: Q1 지도를 유료로 쓸까요, 무료로 쓸까요?\n- 답: 무료 (하루 1,000번까지)\n- 질문: Q2 번호를 넣어 주세요.\n- 답: 했어요 (확인하고 이어 갑니다)`))
+    assert.ok(log.includes('goal-command.md에 지금 적힌 `/goal` 줄을 답의 마지막 문단에'))
   }))
 
   test('--behavior를 모르는 옛 Paseo에는 빼고 보낸다', withServer({}, async s => {
@@ -152,6 +205,23 @@ describe('웹 보드', { concurrency: 8 }, () => {
     assert.equal((await (await s.post('api/link', { agentId: 'bbbb2222-0000', mode: 'auto' })).json()).link.name, '골 작업 세션')
     assert.equal((await (await s.post('api/link', { agentId: 'bbbb2222-0000', mode: 'explicit' })).json()).link.name, '코덱스 세션')
     assert.equal((await (await s.post('api/link', { agentId: 'aaaa1111-0000', mode: 'user' })).json()).link.name, '골 작업 세션')
+  }))
+
+  test('연결: 세션 목록을 못 읽은 동안 새 대화가 저절로 자리를 빼앗지 않는다', withServer({}, async s => {
+    writeFileSync(join(s.tmp, 'agents.json'), '깨진 목록')
+    await s.post('api/link', { agentId: 'bbbb2222', mode: 'auto' })
+    s.agents()
+    await s.post('api/link', { agentId: '', mode: 'user' }) // 목록을 새로 읽게 한다
+    for (let i = 0; i < 60 && !(await s.board()).link; i++) await wait(100)
+    assert.equal((await s.board()).link.name, '골 작업 세션')
+  }))
+
+  test('화면에 보이던 받는 곳이 그사이 바뀌었으면 보내지 않고 알린다', withServer({}, async s => {
+    const { link } = await s.board()
+    await s.post('api/link', { agentId: 'bbbb2222', mode: 'user' })
+    assert.match((await (await s.post('api/send', { ...free, to: link.id })).json()).error, /받는 곳이 「코덱스 세션」 대화로 바뀌어 보내지 않았습니다/)
+    assert.equal(s.log(), '')
+    assert.equal((await (await s.post('api/send', { ...free, to: (await s.board()).link.id })).json()).to, '코덱스 세션')
   }))
 
   test('보내면 잠긴다: 일하다 멈춘 것을 보기 전에는 끝났다고 하지 않고, 그동안 아무것도 보내지 않는다', withServer({}, async s => {
@@ -329,6 +399,55 @@ describe('웹 보드', { concurrency: 8 }, () => {
     assert.match((await (await s.post('api/send', free)).json()).error, /기다리는 중이라 보내지 않았습니다/)
   }))
 
+  test('일하던 대화에 보낸 답: 하던 일이 부탁을 다듬은 것만으로는 풀지 않고, 날짜와 함께 까닭이 적히면 푼다', withServer({}, async s => {
+    s.agents('running')
+    await s.post('api/link', { agentId: '', mode: 'user' }); await s.board()
+    await s.post('api/send', free)
+    writeFileSync(join(s.goal, 'PROGRESS.md'), PROGRESS.replace('돈이 드는 선택입니다.', '매달 돈이 드는 선택입니다.'))
+    assert.ok((await s.board()).lock, '글을 다듬은 것은 답을 다룬 것이 아니다')
+    writeFileSync(join(s.goal, 'PROGRESS.md'), PROGRESS.replace('돈이 드는 선택입니다.', '돈이 드는 선택입니다. 2026-12-31에 다시 보기로 했습니다.'))
+    const b = await s.board()
+    assert.deepEqual([b.lock, b.ended.how], [null, 'checked'])
+  }))
+
+  test('목록을 못 읽는 동안에는 1분이 지나도 답을 풀지 않는다', withServer({ extra: ['--wait-ms', '300'] }, async s => {
+    await s.post('api/send', free)
+    writeFileSync(join(s.tmp, 'agents.json'), '깨진 목록')
+    await wait(4300) // 4초마다 다시 묻는다
+    await s.board(); await wait(100)
+    assert.ok((await s.board()).lock)
+  }))
+
+  test('목록을 못 읽게 된 뒤에는 그 전 목록을 보고 짧은 답이 끝났다고 짐작하지 않는다', withServer({}, async s => {
+    await s.post('api/send', free)
+    s.agents('idle', { lastUserMessageAt: later(), updatedAt: later(900) })
+    await wait(4200)
+    assert.ok((await s.board()).lock, '보낸 지 5초가 안 돼 읽은 목록이다')
+    writeFileSync(join(s.tmp, 'agents.json'), '깨진 목록')
+    await wait(4200)
+    await s.board(); await wait(100)
+    assert.ok((await s.board()).lock)
+  }))
+
+  test('보는 화면이 없어도 풀린 답은 기다리지 않고, 답을 기다리는 보드는 쉰다고 꺼지지 않는다', withServer({ extra: ['--idle-ms', '2500', '--tick-ms', '100'] }, async s => {
+    await s.post('api/send', free)
+    await wait(3500)
+    assert.equal(s.child.exitCode, null, '답을 기다리는 보드는 남아 있다')
+    await fetch(s.url + 'api/health') // 방금 누가 물었으면 2.5초는 더 떠 있다. 아래 물음보다 먼저 꺼지지 않게
+    writeFileSync(join(s.goal, 'PROGRESS.md'), PROGRESS.replace('- [!] Q1', '- [x] Q1'))
+    assert.equal((await (await fetch(s.url + 'api/health')).json()).busy, false)
+    for (let i = 0; i < 100 && s.child.exitCode === null; i++) await wait(100)
+    assert.equal(s.child.exitCode, 0, '기다릴 것이 없으면 꺼진다')
+  }))
+
+  test('쉬고 있을 때만 끄라는 요청은 답을 기다리는 동안 거절한다', withServer({}, async s => {
+    await s.post('api/send', free)
+    assert.equal((await s.post('api/quit', { idle: true })).status, 409)
+    assert.equal((await (await fetch(s.url + 'api/health')).json()).busy, true)
+    await s.post('api/unlock', {})
+    assert.equal((await s.post('api/quit', { idle: true })).status, 200)
+  }))
+
   test('답을 기다리는 동안 health가 알리고(그동안 새 판으로 바꾸지 않게), 건네는 중에는 결과를 돌려준 뒤에 꺼진다', withServer({ extra: ['--send-ms', '900'] }, async s => {
     const busy = async () => (await (await fetch(s.url + 'api/health')).json()).busy
     assert.equal(await busy(), false)
@@ -370,6 +489,7 @@ describe('웹 보드', { concurrency: 8 }, () => {
     assert.ok((await s.board()).lock)
     await s.post('api/unlock', {})
     await s.post('api/send', { kind: 'explain' }); await wait(500)
+    assert.equal((await (await fetch(s.url + 'api/health')).json()).busy, false) // 보는 화면이 없어도 풀린다. 그래야 다른 대화가 새 보드를 켠다
     const b = await s.board()
     assert.deepEqual([b.lock, b.ended.how], [null, 'unknown'])
   }))

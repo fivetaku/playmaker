@@ -34,7 +34,7 @@ M2 인증
 - (없음)
 `
 
-// goaljaby 0.6 형식 (체크리스트 없음) + 병렬 진행·사람 대기 (tesladesk media-path-fix 패턴)
+// goaljaby 0.6 형식 (체크리스트 없음) + 병렬 진행·사람 대기
 export const PLAN_LEGACY = `# PLAN
 ## 마일스톤 1: 송신 위임
 - 범위(Scope): 위임 로직, 후보 완화(prflx, 주소 없음)
@@ -60,7 +60,7 @@ M2 실차 기록 — 화면 표시 확인 완료, 3초 기준은 사람 측정 �
 - 1차: ICE 후보 누락
 `
 
-// 사람이 손으로 쓴 표 형식 PLAN (tesladesk PRD 패턴)
+// 사람이 손으로 쓴 표 형식 PLAN
 export const PLAN_TABLE = `# PLAN
 ## 마일스톤과 통과 조건
 | 단계 | 허용 범위 | 통과 조건 | 책임 |

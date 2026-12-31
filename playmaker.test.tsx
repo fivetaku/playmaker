@@ -1,16 +1,18 @@
 import { test, expect, describe, mock } from 'claude-code/testing'
+import { compose, readBoard } from './hooks/parse'
 import { AC_JSON, BLOCKED_PROGRESS, GOAL_COMMAND, LOOP, LOOP_BROKEN, LOOP_DONE, LOOP_GATE, PLAN_ASK, PLAN_LEGACY, PLAN_NEW, PROGRESS_ASK, PROGRESS_LEGACY, PROGRESS_NEW } from './tests/fixtures'
 
 // ── engine mocks ────────────────────────────────────────────
 // clock: false면 시계를 흉내 내지 않는다(mock.clock을 쓰는 시험). 켜면 볼 때마다 0.5초씩 흐른다(이어진 누름이 두 번 누르기로 버려지지 않게)
-function mockEngine(on: any, files: Record<string, string>, mtime: number | ((path: string) => number) = 100, clock = true) {
-  const opened: string[] = []
+// mac: 시작 폴더. 주면 맥처럼 한글 이름을 모아쓴 꼴과 풀어쓴 꼴 어느 쪽으로 불러도 연다. 없으면 리눅스처럼 적힌 글자 그대로여야 연다
+function mockEngine(on: any, files: Record<string, string>, mtime: number | ((path: string) => number) = 100, clock = true, mac = '') {
+  const opened: string[] = [], same = (x: string) => (mac ? x.normalize('NFC') : x), real = (path: string) => Object.keys(files).find(f => same(f) === same(path)) ?? path
   let now = 0
-  on('session.cwd', () => ({ value: '/w' }))
-  on('fs.exists', ($: any, e: any) => ({ value: e.path in files }))
-  on('fs.read', ($: any, e: any) => ({ value: files[e.path] }))
+  on('session.cwd', () => ({ value: mac || '/w' }))
+  on('fs.exists', ($: any, e: any) => ({ value: real(e.path) in files }))
+  on('fs.read', ($: any, e: any) => ({ value: files[real(e.path)] }))
   on('fs.stat', ($: any, e: any) => ({ value: { kind: 'file', size: (files[e.path] ?? '').length, mtimeMs: typeof mtime === 'number' ? mtime : mtime(e.path), isLink: false } }))
-  on('fs.list', ($: any, e: any) => ({ value: [...new Set(Object.keys(files).filter(f => f.startsWith(`${e.path}/`)).map(f => f.slice(e.path.length + 1).split('/')).filter(x => x.length > 1).map(x => x[0]!))].concat(e.path === '/w' ? ['node_modules'] : []).map(name => ({ name, kind: 'dir', size: 0 })) }))
+  on('fs.list', ($: any, e: any) => ({ value: [...new Set(Object.keys(files).filter(f => same(f).startsWith(`${same(e.path)}/`)).map(f => f.split('/').slice(e.path.split('/').length)).filter(x => x.length > 1).map(x => x[0]!))].concat(e.path === '/w' ? ['node_modules'] : []).map(name => ({ name, kind: 'dir', size: 0 })) }))
   if (clock) on('clock.now', () => ({ value: (now += 500) }))
   on('ui.open', ($: any, e: any) => { opened.push(e.id); return { value: { isPlaced: true } } })
   return opened
@@ -78,6 +80,53 @@ test('Paseo 감지: 같은 주소 탭이 있으면 새로 열지 않음', async 
   const text = JSON.stringify(await $.command.run({ ...RUN, args: 'web' }))
   expect(text).toContain('이미 열려 있습니다')
   expect(calls).toEqual(['browser_list_tabs'])
+})
+
+for (const c of [
+  { name: '이 골의 옛 보드가 있던 탭', at: 'http://127.0.0.1:4777/', title: '주차 · playmaker', dir: '/w/goal', calls: ['browser_list_tabs', 'browser_navigate'] },
+  { name: '꺼진 보드의 탭', at: 'http://127.0.0.1:4777/', title: '주차 · playmaker', dir: '', calls: ['browser_list_tabs', 'browser_navigate'] },
+  { name: '다른 골의 보드가 떠 있는 탭은 빼앗지 않고', at: 'http://127.0.0.1:4777/', title: '쇼핑몰 · playmaker', dir: '/w/shop', calls: ['browser_list_tabs', 'browser_new_tab'] },
+  { name: '주소가 같아도 0.3.2의 화면이 남은 탭', at: 'http://127.0.0.1:4778/', title: '주차 안내 — playmaker', dir: '/w/goal', calls: ['browser_list_tabs', 'browser_navigate'] },
+]) test(`Paseo 탭: ${c.name} → ${c.calls[1]}`, async ($, on) => {
+  mockEngine(on, NEW)
+  const calls: string[] = []
+  on('env.get', () => ({ value: 'agent-1' }))
+  on('process.run', ($: any, e: any) => ({ value: { exitCode: 0, stdout: e.argv[0] !== 'curl' ? 'URL http://127.0.0.1:4778/ started\n' : c.dir && e.argv.at(-1) === `${c.at}api/health` ? JSON.stringify({ app: 'playmaker', dir: c.dir }) : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('mcp.call', ($: any, e: any) => {
+    calls.push(e.tool)
+    return { value: { content: [{ type: 'text', text: JSON.stringify({ result: { tabs: [{ browserId: 'x', url: 'https://example.com/', title: 'playmaker' }, { browserId: 'b1', url: c.at, title: c.title }] } }) }], isError: false } }
+  })
+  await $.command.run({ ...RUN, args: 'web' })
+  expect(calls).toEqual(c.calls)
+})
+
+for (const c of [
+  { name: '이 컴퓨터의 창을 고른다', uname: 'Mac-Studio.local', opens: true },
+  { name: '이 컴퓨터의 창이 없으면 열었다고 하지 않는다', uname: 'other-box', opens: false },
+]) test(`Paseo 앱이 여러 컴퓨터에 열려 있으면 ${c.name}`, async ($, on) => {
+  mockEngine(on, NEW)
+  const made: any[] = []
+  on('env.get', () => ({ value: 'agent-1' }))
+  on('process.run', ($: any, e: any) => ({ value: { exitCode: 0, stdout: e.argv[0] === 'uname' ? `${c.uname}\n` : 'URL http://127.0.0.1:4778/ started\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('mcp.call', ($: any, e: any) => {
+    const args = e.args
+    if (e.tool === 'browser_new_tab') made.push(args.browserHostId)
+    const said = e.tool === 'browser_list_tabs' ? { ok: true, result: { tabs: [] } } : args.browserHostId ? { ok: true }
+      : { ok: false, error: { code: 'browser_host_ambiguous', browserHosts: [{ browserHostId: 'air', label: 'MacBookAir · Window 4 (D8)', canOpenTabs: true }, { browserHostId: 'studio', label: 'Mac-Studio · Window 1 (38)', canOpenTabs: true }] } }
+    return { value: { content: [{ type: 'text', text: JSON.stringify(said) }], isError: false } }
+  })
+  const text = JSON.stringify(await $.command.run(RUN))
+  expect(made).toEqual(c.opens ? [undefined, 'studio'] : [undefined])
+  expect(text.includes('보드는 Mac-Studio 컴퓨터에 열린 Paseo의 playmaker 탭에 있습니다 (새로 열었음)')).toBe(c.opens)
+  expect(text.includes('탭에 있습니다')).toBe(c.opens)
+  expect(text).toContain('http://127.0.0.1:4778/')
+})
+
+test('다른 에이전트가 Paseo로 보낸 명령의 꼬리표를 폴더 경로로 읽지 않는다', async ($, on) => {
+  mockEngine(on, NEW)
+  const args = '<paseo-message kind="agent-message" message-id="m1" source-agent-title="다른 대화" length="10"/>'
+  expect(JSON.stringify(await $.command.run({ ...RUN, args }))).toContain('3단계 중 1단계가 끝났습니다')
+  expect(JSON.stringify(await $.command.run({ ...RUN, args: `goal ${args}` }))).toContain('3단계 중 1단계가 끝났습니다')
 })
 
 test('명령 web: 서버 실패 시 원인 출력', async ($, on) => {
@@ -212,7 +261,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       await ui.press({ key: 'send' })
       await ui.press({ key: 'go' })
       expect(sent.length).toBe(1)
-      expect(sent[0].text).toContain('답: 유료 (한 달 9달러, 하루 10만 번까지)\n질문: Q2')
+      expect(sent[0].text).toContain('- 답: 유료 (한 달 9달러, 하루 10만 번까지)\n- 질문: Q2')
     })
   })
 
@@ -288,7 +337,7 @@ test('기록만 있는 골: 내 차례로 세지 않고, 확인해 달라는 글
   expect(t).not.toContain('내 차례')
   expect(t).toContain('예전 사유')
   await ui.press({ key: 'still' })
-  expect(sent[0].text).toContain('기록: 예전 사유\n기록: 운영 계정 키가 없어')
+  expect(sent[0].text).toContain('- 기록: 예전 사유\n- 기록: 운영 계정 키가 없어')
 })
 
 test('답할 것이 없으면 지금 단계를, 끝나면 봐 주면 좋은 것을 보인다', async ($, on) => {
@@ -305,7 +354,7 @@ test('답할 것이 없으면 지금 단계를, 끝나면 봐 주면 좋은 것�
   await $.command.run(RUN)
   expect(await seen(ui)).toContain('직접 봐 주시면 좋은 것이 한 가지 있습니다.')
   await ui.press({ key: 'look:0' })
-  expect(sent[0].text).toContain('확인할 것: H1 화면을 견본과 비교한다')
+  expect(sent[0].text).toContain('- 확인할 것: H1 화면을 견본과 비교한다')
 })
 
 test('두 번 누르면 두 번째는 버린다: 고른 답이 도로 풀리지 않고, 방금 열린 확인 상자가 읽기도 전에 넘어가지 않는다', async ($, on) => {
@@ -372,6 +421,7 @@ describe('보낸 뒤 잠금', () => {
     return { ui, sent, files }
   }
   test('그 글로 시작한 턴이 끝날 때까지 모두 잠긴다. 하위 에이전트나 다른 글의 턴이 끝나는 것은 세지 않는다', async ($, on) => {
+    base(on)
     const { ui, sent } = await open($, on)
     await ui.press({ key: 'p:0:1' })
     await ui.press({ key: 'send' })
@@ -418,6 +468,110 @@ describe('보낸 뒤 잠금', () => {
     await end()
     expect(await ui.find({ type: 'Button', key: 'explain' })).toBeDefined()
   })
+  test('다른 창에서 이미 답한 부탁이면 한 번 알리고, 한 번 더 누르면 보낸다. 내 창의 답은 턴이 끝나면 지운다', async ($, on) => {
+    const board = readBoard('/w/goal', { plan: PLAN_ASK, progress: PROGRESS_ASK, goalCommand: GOAL_COMMAND })
+    const { about } = compose(board, { kind: 'answer', picks: [{ n: 0, id: 'Q1', label: '무료' }] }, 'claude') as { about: { id: string; was: string }[] }
+    const theirs = { by: '다른 창', at: Date.now(), label: '무료', was: about[0]!.was }, kept: Record<string, any> = { 'sent:/w/goal#Q1': theirs }
+    on('store.get', ($: any, e: any) => ({ value: kept[e.key] }))
+    on('store.set', ($: any, e: any) => { kept[e.key] = e.value; return { value: undefined } })
+    on('store.delete', ($: any, e: any) => { delete kept[e.key]; return { value: undefined } })
+    on('session.id', () => ({ value: '이 창' }))
+    const toasts: string[] = []
+    on('ui.toast', ($: any, e: any) => { toasts.push(JSON.stringify(e)); return { value: undefined } })
+    const { ui, sent } = await open($, on)
+    await ui.press({ key: 'p:1:1' }) // 그 창이 답하지 않은 부탁은 그냥 간다
+    await ui.press({ key: 'send' })
+    expect([sent.length, toasts.length]).toEqual([1, 0])
+    await (await turn($, 't0', sent[0].text))()
+    expect(kept).toEqual({ 'sent:/w/goal#Q1': theirs }) // 제 쪽지만 지운다
+    await ui.press({ key: 'p:0:0' }); await ui.press({ key: 'send' }); await ui.press({ key: 'go' })
+    expect(sent.length).toBe(1)
+    expect(toasts.join()).toContain('이미 답한 부탁입니다(「무료」)')
+    await ui.press({ key: 'go' })
+    expect(sent.length).toBe(2)
+    expect(sent[1].text).toContain('- 답: 유료')
+    expect(kept['sent:/w/goal#Q1'].by).toBe('이 창')
+  })
+  test('다른 창이 답했어도 기록에서 부탁이 달라졌거나 오래됐으면 막지 않는다', async ($, on) => {
+    const old = { by: '다른 창', at: Date.now(), label: '무료', was: '{"그때":"다른 모습"}' }
+    mock.store(on, { 'sent:/w/goal#Q1': old })
+    on('session.id', () => ({ value: '이 창' }))
+    const { ui, sent } = await open($, on)
+    await ui.press({ key: 'p:0:1' })
+    await ui.press({ key: 'send' })
+    expect(sent.length).toBe(1)
+  })
+  const asked = readBoard('/w/goal', { plan: PLAN_ASK, progress: PROGRESS_ASK, goalCommand: GOAL_COMMAND }).asks
+  const slip = (n: number, more: any = {}) => ({ by: '다른 창', at: Date.now(), label: asked[n]!.answers[1]!.label, was: JSON.stringify(asked[n]), ...more })
+  const shared = (on: any, kept: Record<string, any>) => {
+    on('store.get', ($: any, e: any) => ({ value: kept[e.key] })); on('store.set', ($: any, e: any) => { kept[e.key] = e.value; return { value: undefined } })
+    on('store.delete', ($: any, e: any) => { delete kept[e.key]; return { value: undefined } }); on('store.keys', () => ({ value: Object.keys(kept) }))
+    on('session.id', () => ({ value: '이 창' }))
+    const toasts: any[] = []; on('ui.toast', ($: any, e: any) => { toasts.push(e); return { value: undefined } })
+    return toasts
+  }
+  test('쪽지: 6시간이 지난 것은 보지 않는다', async ($, on) => {
+    const toasts = shared(on, { 'sent:/w/goal#Q1': slip(0, { at: Date.now() - 7 * 3600_000 }) })
+    const { ui, sent } = await open($, on)
+    await ui.press({ key: 'p:0:0' }); await ui.press({ key: 'send' }); await ui.press({ key: 'go' })
+    expect([sent.length, toasts.length]).toEqual([1, 0])
+  })
+  test('쪽지: 다른 창이 한 글로 둘에 답했으면 부탁마다 알린다. 하던 일이 글만 다듬은 것은 다룬 것이 아니다', async ($, on) => {
+    const at = Date.now(), toasts = shared(on, { 'sent:/w/goal#Q1': slip(0, { at, was: JSON.stringify({ ...asked[0], why: '전의 까닭' }) }), 'sent:/w/goal#Q2': slip(1, { at }) })
+    const { ui, sent } = await open($, on)
+    await ui.press({ key: 'p:0:1' }); await ui.press({ key: 'send' })
+    expect([sent.length, toasts.length]).toEqual([0, 1])
+    await ui.press({ key: 'p:0:1' }); await ui.press({ key: 'p:1:0' }); await ui.press({ key: 'send' })
+    expect([sent.length, toasts.length]).toEqual([0, 2])
+    await ui.press({ key: 'send' })
+    expect(sent.length).toBe(1)
+  })
+  test('쪽지: 한 번 더 누르라고 한 버튼이 그 자리에 그대로 있다', async ($, on) => {
+    shared(on, { 'sent:/w/goal#Q1': slip(0) })
+    const { ui, sent } = await open($, on)
+    const under = async () => { const t = await seen(ui); return t.indexOf('고른 답 2개 보내기') > 0 && t.indexOf('고른 답 2개 보내기') < t.indexOf('시험 문자를 받을 번호를') }
+    await ui.press({ key: 'p:1:0' }); await ui.press({ key: 'p:0:1' }) // 나중에 고른 첫째 부탁 아래에 보내기가 있다
+    expect(await under()).toBe(true)
+    await ui.press({ key: 'send' })
+    expect([sent.length, await under()]).toEqual([0, true])
+  })
+  test('쪽지: 거절된 답, 기록에서 풀린 답, 끝난 대화의 답은 남기지 않는다', async ($, on) => {
+    const kept: Record<string, any> = { 'sent:/w/goal#Q9': slip(0) }, texts: string[] = []
+    let refuse = true
+    shared(on, kept)
+    const files: Record<string, string> = { ...ASK }
+    mockEngine(on, files)
+    on('prompt.submit', ($: any, e: any) => { texts.push(e.text); return refuse ? { drop: '안 됨' } : { text: e.text } })
+    on('turn.start', ($: any, e: any) => ({ turnId: e.turnId })); on('turn.complete', ($: any, e: any) => ({ text: e.answer })); on('session.end', ($: any, e: any) => ({ sessionId: e.sessionId }))
+    await $.command.run(RUN)
+    const ui: any = await $.ui.mount(pane('terminal', 80))
+    const mine = async () => { for (let i = 0; i < 20; i++) await seen(ui); return Object.keys(kept).filter(k => kept[k].by === '이 창') }
+    await ui.press({ key: 'p:0:1' }); await ui.press({ key: 'send' })
+    expect(await mine()).toEqual([])
+    refuse = false
+    await ui.press({ key: 'send' })
+    expect(await mine()).toEqual(['sent:/w/goal#Q1'])
+    await turn($, 't1', texts.at(-1)!)
+    files['/w/goal/PROGRESS.md'] = PROGRESS_ASK.replace('- [!] Q1', '- [x] Q1')
+    await $.command.run(RUN)
+    expect(await mine()).toEqual([])
+    await ui.press({ key: 'p:1:1' }); await ui.press({ key: 'send' })
+    expect(await mine()).toEqual(['sent:/w/goal#Q2'])
+    await ($ as any).session.end({ reason: 'other', sessionId: '이 창', resume: { id: 'x' } })
+    expect(Object.keys(kept)).toEqual(['sent:/w/goal#Q9'])
+  })
+  test('이어서 누르면 멈출 때까지 한 번으로 보고, 시계가 뒤로 가도 누름을 버리지 않는다', async ($, on) => {
+    mockEngine(on, { ...ASK }, 100, false)
+    let now = 5_000_000
+    on('clock.now', () => ({ value: now }))
+    await $.command.run(RUN)
+    const ui: any = await $.ui.mount(pane('terminal', 80))
+    for (const t of [0, 300, 300]) { now += t; await ui.press({ key: 'p:0:1' }) }
+    expect(await ui.find({ type: 'Button', key: 'send' })).toBeDefined() // 셋째까지 세면 고른 답이 도로 풀린다
+    now -= 3_600_000
+    await ui.press({ key: 'p:0:1' })
+    expect(await ui.find({ type: 'Button', key: 'send' })).toBeUndefined()
+  })
   test('기다리지 않고 풀 수 있고, 거절되면 잠그지 않는다', async ($, on) => {
     mockEngine(on, ASK)
     let refuse = false
@@ -455,7 +609,7 @@ describe('여러 골과 차례를 기다리는 글', () => {
     expect(await seen(ui)).toContain('○ 했어요')
     await ui.press({ key: 'p:0:1' })
     await ui.press({ key: 'send' })
-    expect(sent[0].text).toContain('골 폴더: /w/shop\n질문: Q1')
+    expect(sent[0].text).toContain('골 폴더: /w/shop\n- 질문: Q1')
     expect(sent[0].text).not.toContain('Q2')
   })
   test('질문이 바뀌면 골라 둔 답을 버리고, 위에 새 부탁이 끼어들면 그대로 둔다', async ($, on) => {
@@ -581,6 +735,35 @@ describe('여러 골과 차례를 기다리는 글', () => {
     await $.command.run({ ...RUN, command: 'goal', args: '모든 작업이 끝나면 완료다.' })
     expect(await seen(ui)).toContain('쇼핑몰')
   })
+  test('차례를 기다리는 동안 다른 골의 보드를 열어 두었어도, 하던 일이 다듬은 부탁 때문에 풀리지 않는다', async ($, on) => {
+    const sent = catchPrompts(on)
+    const files: Record<string, string> = { ...ASK, ...SHOP }
+    const ui = await open($, on, files, 'goal')
+    await turn($, 'busy', '다른 일')
+    await ui.press({ key: 'p:1:1' })
+    await ui.press({ key: 'send' })
+    await $.command.run({ ...RUN, args: 'shop' })
+    files['/w/goal/PROGRESS.md'] = PROGRESS_ASK.replace('본인만 넣을 수 있습니다.', '본인만 넣을 수 있습니다. 국번까지 적습니다.')
+    await turn($, 't1', sent[0].text)
+    expect(await seen(ui)).toContain('쇼핑몰') // 보던 골은 그대로다
+    await $.command.run({ ...RUN, args: 'goal' })
+    expect(await seen(ui)).toContain('보낸 답 1 · 확인하는 중')
+  })
+  test('먼저 보낸 답이 거절돼도 그 뒤에 보낸 답의 잠금은 그대로다', async ($, on) => {
+    const texts: string[] = [], end: ((v: any) => void)[] = []
+    on('prompt.submit', async ($: any, e: any) => { texts.push(e.text); return await new Promise(ok => end.push(ok)) })
+    on('ui.toast', () => ({ value: undefined }))
+    const ui = await open($, on, { ...ASK })
+    const until = async (n: number) => { for (let i = 0; i < 300 && texts.length < n; i++) await seen(ui) }
+    await turn($, 'busy', '다른 일')
+    await ui.press({ key: 'p:0:1' }); const one = ui.press({ key: 'send' }); await until(1)
+    await ui.press({ key: 'free' })
+    await ui.press({ key: 'p:1:0' }); const two = ui.press({ key: 'send' }); await until(2)
+    end[0]!({ drop: '안 됨' }); await one
+    expect(await ui.find({ type: 'Button', key: 'p:1:1' })).toBeUndefined()
+    end[1]!({ drop: '안 됨' }); await two
+    expect(await ui.find({ type: 'Button', key: 'p:1:1' })).toBeDefined() // 제 글이 거절되면 풀린다
+  })
   test('차례를 기다리는 답은 하던 일이 부탁을 다듬어도 잠겨 있다. 전해진 뒤에 까닭이 적히면 풀린다', async ($, on) => {
     const sent = catchPrompts(on)
     const files: Record<string, string> = { ...ASK }
@@ -701,6 +884,40 @@ test('웹 보드: Paseo 세션을 넘기고, 골마다 다른 키를 쓰되 같�
   expect(runs[0]![4] === runs[4]![4]).toBe(false)
 })
 
+test('한글 폴더 이름이 풀어쓴 꼴로 저장돼 있어도 모아써서 부르면 같은 폴더로 본다. 보드가 둘 뜨지 않게', async ($, on) => {
+  const app = '주차앱'.normalize('NFD'), dirs = [`/w/${app}`, `/w/x/y/z/${app}`, `/out/${app}`]
+  mockEngine(on, Object.fromEntries(dirs.flatMap(d => [[`${d}/PLAN.md`, PLAN_NEW], [`${d}/PROGRESS.md`, PROGRESS_NEW]])))
+  const runs: string[] = []
+  on('process.run', ($: any, e: any) => { runs.push(e.argv[2]); return { value: { exitCode: 0, stdout: 'URL http://127.0.0.1:4778/ started\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } })
+  for (const args of ['web 주차앱', 'web', 'web x/y/z/주차앱', 'web /out/주차앱/']) await $.command.run({ ...RUN, args })
+  expect(runs).toEqual([dirs[0], dirs[0], dirs[1], dirs[2]])
+})
+
+// 맥: 폴더 이름은 풀어쓴 꼴로 적혀 있고, 어느 꼴로 불러도 열리며, Claude Code는 시작 폴더를 모아쓴 꼴로 알려 준다
+describe('맥에서 풀어쓴 이름으로 만든 한글 폴더: 어떻게 불러도 보드는 하나다', () => {
+  const NAME = '주차앱', LINE = GOAL_COMMAND.replace('/goal ', '').trim()
+  const start = (on: any, cwd: string) => {
+    const at = `/w/${NAME.normalize('NFD')}/PRD`, runs: string[] = []
+    mockEngine(on, { [`${at}/PLAN.md`]: PLAN_ASK, [`${at}/PROGRESS.md`]: PROGRESS_ASK, [`${at}/goal-command.md`]: GOAL_COMMAND }, 100, true, cwd)
+    on('env.get', ($: any, e: any) => ({ value: e.name === 'PASEO_AGENT_ID' ? 'agent-1' : undefined }))
+    on('process.run', ($: any, e: any) => { if (e.argv[0] === 'sh') runs.push(`${e.argv[2]} ${e.argv[4]}`); return { value: { exitCode: 0, stdout: 'URL http://127.0.0.1:4778/ started\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } })
+    on('mcp.call', () => ({ value: { content: [{ type: 'text', text: '{}' }], isError: false } }))
+    on('tool.call', () => ({ result: { ref: 'x', result: 'ok', text: 'ok' } }))
+    on('command.run', { command: 'goal' }, () => ({ text: 'goal-core' }))
+    return runs
+  }
+  for (const [where, cwd, typed] of [['그 폴더 안에서', `/w/${NAME}`, 'PRD'], ['그 위 폴더에서', '/w', `${NAME}/PRD`]] as const) test(`${where} 켰을 때: 저절로 찾은 것, 적은 것, AI가 쓴 것, /goal`, async ($, on) => {
+    const runs = start(on, cwd)
+    const ui: any = await $.ui.mount(pane('terminal', 80))
+    for (const args of ['web', `web ${typed}`, `web ${typed.normalize('NFD')}`]) await $.command.run({ ...RUN, args })
+    await ($ as any).tool.call({ tool: 'Write', file_path: `/w/${NAME}/PRD/goal-command.md`, content: 'x' })
+    await $.command.run({ ...RUN, command: 'goal', args: LINE })
+    for (let i = 0; i < 200 && runs.length < 4; i++) await seen(ui)
+    await $.command.run({ ...RUN, args: 'web' })
+    expect([runs.length, new Set(runs).size]).toEqual([5, 1])
+  })
+})
+
 test('Paseo에서 이 골의 /goal을 돌리면 그 대화가 답을 받는다. 다른 /goal이나 세션 시작은 받던 대화를 바꾸지 않는다', async ($, on) => {
   mockEngine(on, ASK)
   const modes: string[] = []
@@ -715,6 +932,85 @@ test('Paseo에서 이 골의 /goal을 돌리면 그 대화가 답을 받는다. 
   await $.command.run({ ...RUN, command: 'goal', args: '다른 일을 끝낸다' })
   await until(2)
   expect(modes).toEqual(['explicit', 'auto'])
+})
+
+describe('Paseo: /goal 줄이 같은 골이 둘일 때', () => {
+  const LINE = '모든 작업이 끝나면 완료다.'
+  const SHOP = { '/w/shop/PLAN.md': PLAN_ASK.replace('주차 안내 앱', '쇼핑몰'), '/w/shop/PROGRESS.md': PROGRESS_ASK, '/w/shop/goal-command.md': `/goal ${LINE}\n` }
+  const open = async ($: any, on: any, more: Record<string, string> = {}) => {
+    mockEngine(on, { ...ASK, ...SHOP, '/w/goal/goal-command.md': `/goal ${LINE}\n`, ...more }, path => (path.startsWith('/w/shop') ? 200 : 100)) // 쇼핑몰이 더 최근에 바뀌었다
+    const runs: string[] = []
+    on('turn.start', ($: any, e: any) => ({ turnId: e.turnId }))
+    on('turn.complete', ($: any, e: any) => ({ text: e.answer }))
+    on('env.get', ($: any, e: any) => ({ value: ({ PASEO_AGENT_ID: 'agent-1', PASEO_CLI: '/bin/paseo', PASEO_AGENT_CWD: '/w' } as Record<string, string>)[e.name] }))
+    on('process.run', ($: any, e: any) => { if (e.argv[0] === 'sh') runs.push(`${e.argv[2]} ${e.argv.at(-1)}`); return { value: { exitCode: 0, stdout: 'URL http://127.0.0.1:4778/ started\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } })
+    on('mcp.call', () => ({ value: { content: [{ type: 'text', text: '{}' }], isError: false } }))
+    on('command.run', { command: 'goal' }, () => ({ text: 'goal-core' }))
+    const ui: any = await $.ui.mount(pane('terminal', 80))
+    return async (args: string) => { const n = runs.length; await $.command.run({ ...RUN, command: 'goal', args }); for (let i = 0; i < 200 && runs.length === n; i++) await seen(ui); return runs.slice(n).join() }
+  }
+  test('웹 보드에서 온 답이 다시 시작한 골이면 그 글의 골이 이 대화를 받는 곳으로 삼는다. 가릴 수 없으면 받던 대화를 옮기지 않는다', async ($, on) => {
+    const goal = await open($, on)
+    await (await turn($, 't1', '[playmaker] 부탁에 대한 답입니다.\n골 폴더: /w/goal\n- 질문: Q1 지도\n- 답: 무료'))()
+    expect(await goal(LINE)).toBe('/w/goal explicit')
+    await (await turn($, 't2', '이어서 해 줘'))()
+    expect(await goal(LINE)).toBe('/w/shop auto')
+  })
+  test('다 끝난 골은 줄이 같아도 세지 않는다. 더 최근에 바뀌었어도 안 끝난 골이다', async ($, on) => {
+    const goal = await open($, on, { '/w/shop/PLAN.md': SHOP['/w/shop/PLAN.md'].replace(/\[[ !]\]/g, '[x]'), '/w/shop/PROGRESS.md': '# PROGRESS\n' })
+    expect(await goal(LINE)).toBe('/w/goal explicit')
+  })
+  const deep = '/w/a/b/c/new' // 찾는 범위(두 단계)보다 깊은 골
+  const DEEP = Object.fromEntries(Object.entries(SHOP).map(([k, v]) => [k.replace('/w/shop', deep), v]))
+  const over = (dir: string) => ({ [`${dir}/PLAN.md`]: PLAN_ASK.replace(/\[[ !]\]/g, '[x]'), [`${dir}/PROGRESS.md`]: '# PROGRESS\n' })
+  const files = ($: any, on: any) => { on('tool.call', () => ({ result: { ref: 'x', result: 'ok', text: 'ok' } })); return (tool: string, file_path: string, more = {}) => $.tool.call({ tool, file_path, ...(tool === 'Write' ? { content: 'x' } : {}), ...more }) }
+  test('찾는 범위보다 깊이 있어도 이 대화가 방금 쓴 골이면 그 골이다. 줄이 같은 지난 골의 답을 이 대화로 끌어오지 않는다', async ($, on) => {
+    const use = files($, on), goal = await open($, on, DEEP)
+    await use('Write', `${deep}/goal-command.md`)
+    await use('Read', '/w/shop/readme.md') // 골 문서가 아니면 세지 않는다
+    expect(await goal(LINE)).toBe(`${deep} explicit`)
+  })
+  test('깊이 있는 골을 읽기만 했거나 /clear 뒤에 이어 가도 그 골을 찾는다. 줄이 같은 골이 또 있으면 받던 대화는 옮기지 않는다', async ($, on) => {
+    on('session.end', ($: any, e: any) => ({ sessionId: e.sessionId }))
+    const use = files($, on), goal = await open($, on, { ...DEEP, ...over('/w/goal'), ...over('/w/shop') })
+    await use('Read', `${deep}/PROGRESS.md`)
+    expect(await goal(LINE)).toBe(`${deep} explicit`) // 안 끝난 골은 이것뿐이다
+    await use('Write', `${deep}/PROGRESS.md`)
+    await ($ as any).session.end({ reason: 'clear', sessionId: '이 창', resume: { id: 'x' } })
+    expect(await goal(LINE)).toBe(`${deep} explicit`)
+  })
+  test('이 대화가 쓴 골이 끝났으면, 줄이 같은 다른 골을 시작할 때 그 골을 연다', async ($, on) => {
+    const use = files($, on), goal = await open($, on, over('/w/goal'))
+    await use('Edit', '/w/goal/PROGRESS.md')
+    expect(await goal(LINE)).toBe('/w/shop explicit')
+  })
+  test('읽기만 한 골, 하위 에이전트가 쓴 골, /clear 앞에 쓴 골로는 정하지 않는다. 가장 최근에 바뀐 골을 열되 받던 대화는 그대로 둔다', async ($, on) => {
+    on('session.end', ($: any, e: any) => ({ sessionId: e.sessionId }))
+    const use = files($, on), goal = await open($, on)
+    await use('Read', '/w/goal/PLAN.md')
+    expect(await goal(LINE)).toBe('/w/shop auto')
+    await use('Write', '/w/goal/PLAN.md', { agentId: 'sub' })
+    expect(await goal(LINE)).toBe('/w/shop auto')
+    await use('Write', '/w/goal/PLAN.md')
+    expect(await goal(LINE)).toBe('/w/goal explicit')
+    await ($ as any).session.end({ reason: 'clear', sessionId: '이 창', resume: { id: 'x' } })
+    expect(await goal(LINE)).toBe('/w/shop auto')
+  })
+  test('시작 폴더 밖의 골을 보드에 열어 두었으면, 골이 아닌 PLAN.md를 읽어도 그 골을 후보에서 빼지 않는다', async ($, on) => {
+    const use = files($, on), goal = await open($, on, { '/out/app/PLAN.md': PLAN_ASK, '/out/app/PROGRESS.md': PROGRESS_ASK, '/out/app/goal-command.md': '/goal 바깥 골이 끝나면 완료다.\n', '/w/docs/PLAN.md': '# 계획' })
+    await $.command.run({ ...RUN, args: '/out/app' })
+    await use('Read', '/w/docs/PLAN.md')
+    expect((await goal('바깥 골이 끝나면 완료다.')).split(',').at(-1)).toBe('/out/app explicit')
+  })
+  test('보드에서 온 글의 골 폴더가 사라졌으면 그 글로 정하지 않는다', async ($, on) => {
+    const goal = await open($, on)
+    await (await turn($, 't1', '[playmaker] 부탁에 대한 답입니다.\n골 폴더: /w/gone\n- 질문: Q1 지도\n- 답: 무료'))()
+    expect(await goal('어느 골에도 없는 줄')).toBe('/w/shop auto')
+  })
+  test('여러 줄로 적힌 옛 골의 줄도 알아본다: 통째로, 첫 문단을 이어 붙여, 첫 줄만', async ($, on) => {
+    const goal = await open($, on, { '/w/goal/goal-command.md': '# goal\n\n/goal 기준이 모두 통과하면 완료다.\n먼저 PRD를 읽는다.\n\n작업마다 기록한다.\n' })
+    for (const args of ['기준이 모두 통과하면 완료다.\n먼저 PRD를 읽는다.\n\n작업마다 기록한다.', '기준이 모두 통과하면 완료다. 먼저 PRD를 읽는다.', '기준이 모두 통과하면 완료다.']) expect(await goal(args)).toBe('/w/goal explicit')
+  })
 })
 
 test('작업판 카드는 작업 번호로 기억한다: 위에 새 작업이 끼어들어도 쓰던 글이 다른 작업으로 가지 않는다', async ($, on) => {
